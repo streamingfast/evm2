@@ -1,20 +1,31 @@
 use super::{
-    BytecodeRef, Gas, Host, InstrStop, Memory, Message, Pc, Result, StackBacking, StackMut,
-    StackRef, Word,
+    BytecodeRef, Gas, Host, InstrStop, Memory, Message, MessageInput, Pc, Result, StackBacking,
+    StackMut, StackRef, Word,
 };
 use crate::{
     EvmTypesHost, ExecutionConfig, ExecutionError, HostError, SpecId, Version,
     bytecode::Bytecode,
-    env::TxEnv,
-    evm::inspector::Inspector,
-    interpreter::dispatch,
+    evm::inspector::{Inspector, OpcodeSet},
+    interpreter::{
+        dispatch::{self, InstrTable},
+        opcode::OpCode,
+    },
     trustme,
     version::{EvmFeatures, GasParams},
 };
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, format, vec::Vec};
 use alloy_primitives::{Address, B256, Bytes};
 use core::{fmt, hint::cold_path, ops::Range, ptr::NonNull};
 use derive_where::derive_where;
+
+/// Instruction table for a sparse set of stepped opcodes.
+struct SparseTable<T: EvmTypesHost> {
+    /// The stepped opcodes.
+    steps: OpcodeSet,
+    /// The config's inspect table the entries at `steps` came from.
+    source: *const InstrTable<T>,
+    instructions: InstrTable<T>,
+}
 
 /// EVM interpreter.
 #[derive_where(Debug)]
@@ -32,11 +43,25 @@ pub struct Interpreter<'frame, 'host, T: EvmTypesHost> {
     pub(in crate::interpreter) pc: *const u8,
     output: Range<u32>,
     #[derive_where(skip)]
-    tx_env: Option<&'frame TxEnv<T>>,
-    #[derive_where(skip)]
     message: Option<&'frame Message<T>>,
+    /// The bytes of the message's input: the message's own bytes, or the caller's memory for an
+    /// input that is a range of it, with the lifetime erased. The suspended caller does not change
+    /// its memory until this frame returns.
+    pub(in crate::interpreter) input: &'frame [u8],
+    /// The number [`Evm`](crate::Evm) gave this frame when it entered it, which tells a range of
+    /// this frame's memory from one of another frame. Zero for a frame that `Evm` does not run.
+    frame: u64,
     host: Option<NonNull<T::Host<'host>>>,
     inspector: Option<NonNull<dyn Inspector<T> + 'host>>,
+    /// Opcodes the inspector steps on the table this frame runs on.
+    steps: OpcodeSet,
+    /// Whether the inspector's config changed while the last `hooked` instruction ran. The frame
+    /// leaves the dispatch after the instruction and continues on the table for the new config.
+    reload: bool,
+    /// The last sparse inspected run's step set, the config table it was built from, and the
+    /// table.
+    #[derive_where(skip)]
+    inspect_table: Option<Box<SparseTable<T>>>,
     pub(in crate::interpreter) stack_len: usize,
     #[derive_where(skip)]
     pub(in crate::interpreter) stack: Box<StackBacking>,
@@ -47,6 +72,9 @@ pub struct Interpreter<'frame, 'host, T: EvmTypesHost> {
     spec: SpecId,
     features: EvmFeatures,
     is_static: bool,
+    /// Whether [`Self::call_input`] returns a range of memory. Set only for frames that
+    /// [`Evm`](crate::Evm) runs, which resolves the range against this frame's memory.
+    lends_memory: bool,
 }
 
 // SAFETY: The interpreter's internal pointers are always valid. `pc` and `bytecode_ref` point into
@@ -58,17 +86,15 @@ unsafe impl<T> Send for Interpreter<'_, '_, T>
 where
     T: EvmTypesHost,
     T::MessageExt: Sync,
-    T::TxEnvExt: Sync,
 {
 }
 
 impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
-    /// Creates an interpreter from a transaction-global environment and a frame-local message,
-    /// which carries the bytecode to run.
-    pub fn new(tx_env: &'frame TxEnv<T>, message: &'frame Message<T>) -> Self {
+    /// Creates an interpreter from a frame-local message, which carries the bytecode to run.
+    pub fn new(message: &'frame Message<T>) -> Self {
         // SAFETY: Calling init right after.
         let mut interp = unsafe { Self::uninit() };
-        interp.init(tx_env, message);
+        interp.init(message);
         interp
     }
 
@@ -87,12 +113,17 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
             result: Ok(()),
             error: None,
             output: 0..0,
-            tx_env: None,
             message: None,
+            input: &[],
+            frame: 0,
             is_static: false,
+            lends_memory: false,
             return_data: Bytes::new(),
             host: None,
             inspector: None,
+            steps: OpcodeSet::EMPTY,
+            reload: false,
+            inspect_table: None,
             spec: SpecId::DEFAULT,
             features: EvmFeatures::empty(),
             // SAFETY: `MaybeUninit<Word>` does not need initialization.
@@ -101,7 +132,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     }
 
     /// Initializes this interpreter for a new frame, retaining reusable allocations.
-    fn init(&mut self, tx_env: &'frame TxEnv<T>, message: &'frame Message<T>) {
+    fn init(&mut self, message: &'frame Message<T>) {
         let gas_limit = message.gas_limit;
         let is_static = message.is_static();
         self.set_bytecode(&message.code);
@@ -111,9 +142,11 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         self.result = Ok(());
         self.error = None;
         self.output = 0..0;
-        self.tx_env = Some(tx_env);
         self.message = Some(message);
+        self.input = message.input.as_owned().map_or(&[][..], |input| &input[..]);
         self.is_static = is_static;
+        self.lends_memory = false;
+        self.frame = 0;
         self.return_data = Bytes::new();
     }
 
@@ -127,8 +160,8 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     pub(crate) fn clear_frame_refs(&mut self) {
         self.bytecode = Default::default();
         self.bytecode_ref = None;
-        self.tx_env = None;
         self.message = None;
+        self.input = &[];
         self.host = None;
         self.inspector = None;
     }
@@ -249,6 +282,54 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         &mut self.memory
     }
 
+    /// Returns the range of memory at `offset` of `len` bytes as the input of a call message: a
+    /// range of this frame's memory when this frame is run by [`Evm`](crate::Evm), and a copy
+    /// otherwise.
+    ///
+    /// The range is only meaningful for the host that runs this frame, which reads it from this
+    /// frame's memory when it executes the message, so it must be in bounds of memory.
+    #[inline]
+    #[doc(hidden)]
+    pub fn call_input(&self, offset: usize, len: usize) -> MessageInput {
+        if len == 0 {
+            return MessageInput::default();
+        }
+        if !self.lends_memory {
+            return Bytes::copy_from_slice(self.memory.slice(offset, len)).into();
+        }
+        MessageInput::borrowed(offset..offset + len, self.frame)
+    }
+
+    /// Returns the bytes of the active message's input.
+    #[inline]
+    pub const fn input(&self) -> &[u8] {
+        self.input
+    }
+
+    /// Returns the number [`Evm`](crate::Evm) gave this frame when it entered it.
+    #[inline]
+    pub(crate) const fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    /// Sets the number [`Evm`](crate::Evm) gave this frame when it entered it.
+    #[inline]
+    pub(crate) const fn set_frame(&mut self, frame: u64) {
+        self.frame = frame;
+    }
+
+    /// Sets the bytes of the active message's input.
+    #[inline]
+    pub(crate) const fn set_input(&mut self, input: &'frame [u8]) {
+        self.input = input;
+    }
+
+    /// Lets [`Self::call_input`] return ranges of this frame's memory for the rest of this frame.
+    #[inline]
+    pub(crate) const fn lend_memory(&mut self) {
+        self.lends_memory = true;
+    }
+
     /// Returns the current interpreter result.
     #[inline]
     pub const fn result(&self) -> Result {
@@ -278,13 +359,6 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     #[doc(hidden)]
     pub const fn message_field_offset_for_jit() -> usize {
         core::mem::offset_of!(Self, message)
-    }
-
-    /// Returns the cached transaction-global environment.
-    #[inline]
-    pub const fn tx_env(&self) -> &'frame TxEnv<T> {
-        // SAFETY: `tx_env` is initialized before execution starts.
-        unsafe { self.tx_env.unwrap_unchecked() }
     }
 
     /// Returns return data from the last call-like operation.
@@ -434,6 +508,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         self.features = version.features;
         self.host = Some(NonNull::from(host));
         self.inspector = None;
+        self.reload = false;
     }
 
     /// Runs the host's instruction implementation for the opcode at `pc` on the interpreter
@@ -462,7 +537,8 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         // SAFETY: `prepare_run` installed the host, which outlives the run.
         let config = unsafe { host.as_ref() }.execution_config();
         // SAFETY: `pc` is in bounds.
-        let mut pc = Pc::new(unsafe { bytecode.as_ptr().add(pc) });
+        let offset = pc;
+        let mut pc = Pc::new(unsafe { bytecode.as_ptr().add(offset) });
         let instr = config.opcode_config().instruction(pc.op()).instr;
         self.stack_len = stack_len;
         let this: *mut Self = self;
@@ -478,9 +554,31 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         instr(&mut pc, stack.reborrow(), state)?;
         // Compiled code continues at the next instruction.
         if pc.as_ptr() != start {
-            return Err(InstrStop::FatalExternalError);
+            return Err(self.fail_host_instruction(
+                offset,
+                format_args!("moved the program counter, which compiled code cannot follow"),
+            ));
         }
         Ok(self.stack_len)
+    }
+
+    /// Records a fatal error for the host instruction at `pc` that compiled code cannot continue
+    /// after.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pc` is out of bounds.
+    #[doc(hidden)]
+    pub fn fail_host_instruction(&mut self, pc: usize, detail: fmt::Arguments<'_>) -> InstrStop {
+        let opcode = OpCode::new_or_unknown(self.original_bytecode_slice()[pc]);
+        self.fail(ExecutionError::Fatal(
+            format!(
+                "host instruction {} (0x{:02x}) at pc {pc} {detail}",
+                opcode.as_str(),
+                opcode.get()
+            )
+            .into(),
+        ))
     }
 
     #[inline(never)]
@@ -497,13 +595,94 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         } else {
             // Load the table only after setup: passing it in keeps it in a callee-saved register
             // across setup, which makes the dispatch loop spill the stack pointer.
-            // SAFETY: `prepare_run` initialized the host, and the config is only read here.
-            let config = unsafe { self.execution_config_detached() };
-            let instructions =
-                if inspector.is_some() { config.inspect_instructions } else { config.instructions };
-            dispatch::run(self, instructions)
+            match inspector {
+                Some(_) => self.run_inspected(),
+                None => {
+                    // SAFETY: `prepare_run` initialized the host, and the config is only read
+                    // here.
+                    let config = unsafe { self.execution_config_detached() };
+                    dispatch::run(self, config.instructions)
+                }
+            }
         };
         self.finish_run(stop)
+    }
+
+    /// Runs the frame on the table for its inspector's config, and again on the table for the new
+    /// config each time a child message changes it.
+    ///
+    /// Only `self` is live across the dispatch call, which recurses once per nested frame.
+    #[inline(always)]
+    fn run_inspected(&mut self) -> InstrStop {
+        loop {
+            // A hook before the run, such as `initialize_interp`, may have stopped the frame.
+            if let Err(stop) = self.result {
+                cold_path();
+                return stop;
+            }
+            let instructions = self.select_inspect_table();
+            // SAFETY: The table is a static one, or the one `self` holds until the next selection.
+            let instructions = unsafe { &*instructions };
+            let stop = if self.steps == OpcodeSet::ALL {
+                dispatch::run(self, instructions)
+            } else {
+                self.run_inspected_table(instructions)
+            };
+            if stop != InstrStop::Reload {
+                return stop;
+            }
+            cold_path();
+            self.result = Ok(());
+            self.reload = false;
+        }
+    }
+
+    /// Runs a frame that steps some opcodes, or none. Behind a call, so that its loops are not
+    /// copies inlined into `run_inner`, where they compile worse than the loop for no inspector.
+    #[inline(never)]
+    fn run_inspected_table(&mut self, instructions: &InstrTable<T>) -> InstrStop {
+        dispatch::run(self, instructions)
+    }
+
+    /// Records the opcodes the inspector steps now and returns the table for them. Not inlined, so
+    /// that its temporaries stay out of the frame of `run_inspected`.
+    #[inline(never)]
+    fn select_inspect_table(&mut self) -> *const InstrTable<T> {
+        // SAFETY: `prepare_run` initialized the host. The config is read again on each reload and
+        // only its static tables are used, so nothing outlives a replaced config.
+        let config = unsafe { self.execution_config_detached() };
+        // SAFETY: `run_inner` installed the inspector, which is valid for this run.
+        let inspector = unsafe { self.inspector.unwrap_unchecked().as_ref() };
+        self.steps = inspector.inspector_config().steps();
+        if self.steps == OpcodeSet::EMPTY {
+            return config.instructions;
+        }
+        if self.steps == OpcodeSet::ALL {
+            return config.inspect_instructions;
+        }
+        // A sparse set runs the plain handlers, with the inspect table's at the opcodes in the
+        // set. The table lives in this interpreter and is rebuilt when the set or the config
+        // differs from the previous run's, so the pooled interpreters of a deep call stack mostly
+        // reuse theirs.
+        let source = core::ptr::from_ref(config.inspect_instructions);
+        let table = self.inspect_table.get_or_insert_with(|| {
+            Box::new(SparseTable {
+                steps: OpcodeSet::EMPTY,
+                source: core::ptr::null(),
+                instructions: *config.instructions,
+            })
+        });
+        if table.steps != self.steps || table.source != source {
+            table.steps = self.steps;
+            table.source = source;
+            table.instructions = *config.instructions;
+            for op in 0..=u8::MAX {
+                if self.steps.contains(op) {
+                    table.instructions[op as usize] = config.inspect_instructions[op as usize];
+                }
+            }
+        }
+        &raw const table.instructions
     }
 
     /// Takes an owned error recorded by an instruction or inspector hook.
@@ -567,18 +746,42 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
         self.0.inspector.is_some()
     }
 
+    /// Returns the opcodes the inspector steps in this frame.
+    #[inline]
+    #[cfg(not(tco))]
+    pub(crate) const fn steps(&self) -> OpcodeSet {
+        self.0.steps
+    }
+
+    /// Requests a reload if the inspector's config no longer matches the table this frame runs on.
+    /// The dispatch calls it after each `hooked` instruction returns, and leaves for the reload.
+    #[inline(always)]
+    pub(crate) fn note_inspector_config_change(&mut self) {
+        if self.0.inspector.is_some() {
+            self.reload_if_config_changed();
+        }
+    }
+
+    #[inline(never)]
+    fn reload_if_config_changed(&mut self) {
+        if let Some(inspector) = self.0.inspector
+            // SAFETY: The inspector pointer is valid while the frame executes.
+            && unsafe { inspector.as_ref() }.inspector_config().steps() != self.0.steps
+        {
+            self.0.reload = true;
+        }
+    }
+
+    /// Returns whether the running instruction requested a reload.
+    #[inline]
+    pub(crate) const fn reload_requested(&self) -> bool {
+        self.0.reload
+    }
+
     #[inline]
     pub(crate) const fn set_pc_stack_len(&mut self, pc: *const u8, stack_len: usize) {
         self.0.pc = pc;
         self.0.stack_len = stack_len;
-    }
-
-    /// Returns the cached transaction-global environment.
-    #[inline]
-    pub const fn tx(&self) -> &'frame TxEnv<T> {
-        // SAFETY: `tx_env` is initialized at the beginning of `run` and remains set for
-        // instruction execution.
-        unsafe { self.0.tx_env.unwrap_unchecked() }
     }
 
     /// Returns the active base specification ID.
@@ -598,10 +801,7 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
     /// Returns the host implementation.
     #[inline]
     pub const fn host(&mut self) -> &mut T::Host<'host> {
-        // SAFETY: `host` is initialized at the beginning of `run` and cleared before the
-        // method returns. Instruction execution is synchronous, so the pointer cannot outlive the
-        // `run` host borrow.
-        unsafe { self.0.host.unwrap_unchecked().as_mut() }
+        self.0.host()
     }
 
     /// Returns the active runtime version data.
@@ -616,6 +816,12 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
         // SAFETY: `message` is initialized at the beginning of `run` and remains set for
         // instruction execution.
         unsafe { self.0.message.unwrap_unchecked() }
+    }
+
+    /// Returns the bytes of the active message's input.
+    #[inline]
+    pub const fn input(&self) -> &[u8] {
+        self.0.input()
     }
 
     /// Returns whether the active frame forbids state-changing operations.
@@ -698,8 +904,7 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
 
     #[inline]
     pub(crate) fn inspect_step(&mut self, pc: Pc, stack_len: usize) {
-        self.0.pc = pc.as_ptr();
-        self.0.stack_len = stack_len;
+        self.set_pc_stack_len(pc.as_ptr(), stack_len);
         unsafe {
             let mut inspector = self.0.inspector.unwrap_unchecked();
             inspector.as_mut().step(&mut self.0);
@@ -708,16 +913,22 @@ impl<'frame, 'host, T: EvmTypesHost> InterpreterState<'frame, 'host, T> {
 
     #[inline]
     pub(crate) fn inspect_step_end(&mut self, pc: Pc, stack_len: usize) {
-        self.0.pc = pc.as_ptr();
-        self.0.stack_len = stack_len;
-        if self.0.result.is_err_and(InstrStop::is_out_of_gas) {
+        self.set_pc_stack_len(pc.as_ptr(), stack_len);
+        if self.0.result.is_err() {
             cold_path();
-            // Failed charges may leave a wrapped counter until frame settlement.
-            self.0.gas.set_remaining(0);
+            if self.0.result.is_err_and(InstrStop::is_out_of_gas) {
+                // An out-of-gas frame has burned all its gas, so 0 is the real remaining gas.
+                self.0.gas.set_remaining(0);
+            }
         }
         unsafe {
             let mut inspector = self.0.inspector.unwrap_unchecked();
             inspector.as_mut().step_end(&mut self.0);
+        }
+        // A stop the hook set wins over the reload.
+        if self.0.reload && self.0.result.is_ok() {
+            cold_path();
+            self.set_result(Err(InstrStop::Reload));
         }
     }
 
@@ -749,15 +960,14 @@ impl<T: EvmTypesHost> InterpreterPool<T> {
 
     pub(crate) fn pop<'frame, 'host>(
         &mut self,
-        tx_env: &'frame TxEnv<T>,
         message: &'frame Message<T>,
     ) -> Box<Interpreter<'frame, 'host, T>> {
         let frame = match self.frames.pop() {
             Some(mut frame) => {
-                frame.init(tx_env, message);
+                frame.init(message);
                 frame
             }
-            None => Box::new(Interpreter::new(tx_env, message)),
+            None => Box::new(Interpreter::new(message)),
         };
         // SAFETY: Frames stored in the pool have their frame-local references cleared before they
         // are erased to `'static`. Rebinding the lifetime is only used to initialize the next
@@ -790,13 +1000,12 @@ impl<T: EvmTypesHost> InterpreterPool<T> {
 #[cfg(test)]
 mod owned_error_tests {
     use super::*;
-    use crate::{DatabaseError, env::TxEnvExt, interpreter::MessageExt, test_utils::TestTypes};
+    use crate::{DatabaseError, interpreter::MessageExt, test_utils::TestTypes};
 
     #[test]
     fn owned_error_is_taken_on_exit() {
-        let tx = TxEnvExt::default();
         let message = MessageExt::default();
-        let mut interpreter = Interpreter::<TestTypes>::new(&tx, &message);
+        let mut interpreter = Interpreter::<TestTypes>::new(&message);
         let error = DatabaseError::new(core::fmt::Error, false);
         let stop = interpreter.fail(error.clone());
         let result = interpreter.finish_run(stop);

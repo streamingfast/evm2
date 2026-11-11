@@ -1,11 +1,12 @@
 //! System opcode implementations.
 
+use super::require_non_staticcall;
 use crate::{
     EvmFeatures, EvmTypesHost,
     bytecode::Bytecode,
     interpreter::{
-        Gas, Host, InstrStop, InterpreterState, Message, MessageExt, MessageKind, Result, StackMut,
-        Word, derive_create_destination,
+        Gas, Host, InstrStop, InterpreterState, Message, MessageExt, MessageKind, MessageResult,
+        Result, StackMut, Word, create_preaccess_failure, derive_create_destination,
     },
     utils::WordExt,
     version::GasId,
@@ -13,14 +14,6 @@ use crate::{
 use alloy_primitives::{Address, B256, Bytes};
 use core::{cmp::min, ops::Range};
 use evm2_macros::instruction;
-
-#[inline]
-const fn require_non_staticcall<T: EvmTypesHost>(state: &InterpreterState<'_, '_, T>) -> Result {
-    if state.is_static() {
-        return Err(InstrStop::StateChangeDuringStaticCall);
-    }
-    Ok(())
-}
 
 #[inline]
 const fn should_charge_new_account_gas(
@@ -113,21 +106,18 @@ fn load_acc_and_calc_gas<T: EvmTypesHost>(
         code = delegated_account.code;
         code_address = delegated_address;
     }
-    let features = state.version().features;
     let mut new_account_state_gas = 0;
-    // Check emptiness only when new-account gas can apply: after EIP-161 a zero-value call never
-    // pays it, so it skips the extra account lookup.
     if create_empty_account
-        && (!features.contains(EvmFeatures::EIP161) || transfers_value)
-        && state
-            .host()
-            .target_is_empty_for_new_account_gas(&to, features)
-            .map_err(|error| state.fail(error))?
+        && should_charge_new_account_gas(
+            state.feature(EvmFeatures::EIP161),
+            transfers_value,
+            account.is_empty_for_new_account_gas,
+        )
     {
         cost += state.gas_params().get(GasId::NewAccountCost);
         // EIP-8037: value transfer to a new account also charges state gas from
         // the reservoir. Charged before the 63/64 child gas split below.
-        if features.contains(EvmFeatures::EIP8037) && transfers_value {
+        if state.feature(EvmFeatures::EIP8037) && transfers_value {
             new_account_state_gas = state.gas_params().new_account_state_gas();
         }
     }
@@ -171,7 +161,7 @@ fn prepare_call<T: EvmTypesHost>(
         return Err(InstrStop::CallNotAllowedInsideStatic);
     }
 
-    let local_gas_limit = u64::try_from(local_gas_limit).unwrap_or(u64::MAX);
+    let local_gas_limit = local_gas_limit.saturating_to::<u64>();
     let (input_range, prepared_return_memory_range) = get_memory_input_and_out_ranges(
         gas,
         state,
@@ -189,7 +179,7 @@ fn prepare_call<T: EvmTypesHost>(
             kind == MessageKind::Call,
             local_gas_limit,
         )?;
-    let input = memory_range_bytes(state, input_range)?;
+    let input = state.0.call_input(input_range.start, input_range.len());
 
     let current = state.message();
     let (destination, caller, call_value, code_address) = match kind {
@@ -225,21 +215,82 @@ fn prepare_call<T: EvmTypesHost>(
     Ok(new_account_state_gas)
 }
 
+#[instruction(no_stack_preamble, hooked)]
+pub fn call(cx: _) -> Result {
+    call_inner(stack, cx.gas, cx.state, MessageKind::Call)
+}
+
+#[instruction(no_stack_preamble, hooked)]
+pub fn callcode(cx: _) -> Result {
+    call_inner(stack, cx.gas, cx.state, MessageKind::CallCode)
+}
+
+#[instruction(no_stack_preamble, hooked)]
+pub fn delegatecall(cx: _) -> Result {
+    call_inner(stack, cx.gas, cx.state, MessageKind::DelegateCall)
+}
+
+#[instruction(no_stack_preamble, hooked)]
+pub fn staticcall(cx: _) -> Result {
+    call_inner(stack, cx.gas, cx.state, MessageKind::StaticCall)
+}
+
+#[instruction(no_stack_preamble, hooked)]
+pub fn create<const IS_CREATE2: bool>(cx: _) -> Result {
+    create_inner(stack, cx.gas, cx.state, IS_CREATE2)
+}
+
 #[inline(never)]
 fn call_inner<T: EvmTypesHost>(
+    stack: StackMut<'_>,
+    gas: &mut Gas,
+    state: &mut InterpreterState<'_, '_, T>,
+    kind: MessageKind,
+) -> Result {
+    call_with(stack, gas, state, kind, |_, _, _| Ok(()), |_, _, _, _| Ok(()))
+}
+
+/// Executes a call opcode of `kind` with hooks around its child message.
+///
+/// This is the body of [`call`], [`callcode`], [`delegatecall`] and [`staticcall`], for custom
+/// call instructions that need extra behavior. Use it from an
+/// `#[instruction(no_stack_preamble, hooked)]` function with `stack`, `cx.gas` and
+/// `cx.state`. The instruction must be `hooked`, so that the hooks and the host see its pc, opcode,
+/// stack and gas.
+///
+/// `before` runs after every charge the opcode makes, the EIP-8037 new-account state gas
+/// included, and after the forwarded gas is taken from `gas`, right before the child message
+/// executes. It may charge or credit `gas`, edit the child message (for example its `gas_limit`,
+/// `reservoir` or `ext`), or fail the instruction.
+///
+/// `after` runs once the child's gas is merged into `gas` and the upfront new-account state gas of
+/// a failed child is refunded, before the return data is copied and the success word is pushed.
+/// It may charge or credit `gas` or fail the instruction. A fatal child result returns before
+/// `after` runs.
+///
+/// An `Err` from either hook stops the instruction with that error.
+#[inline]
+pub fn call_with<T: EvmTypesHost>(
     mut stack: StackMut<'_>,
     gas: &mut Gas,
     state: &mut InterpreterState<'_, '_, T>,
     kind: MessageKind,
+    before: impl FnOnce(&mut Gas, &mut InterpreterState<'_, '_, T>, &mut Message<T>) -> Result,
+    after: impl FnOnce(
+        &mut Gas,
+        &mut InterpreterState<'_, '_, T>,
+        &Message<T>,
+        &MessageResult<T>,
+    ) -> Result,
 ) -> Result {
     let mut message = Message::<T>::default();
     let mut return_memory_range = 0..0;
     let new_account_state_gas =
         prepare_call(stack.reborrow(), gas, state, kind, &mut message, &mut return_memory_range)?;
+    before(gas, state, &mut message)?;
 
-    let tx_env = state.tx();
     let mut result =
-        state.host().execute_message(tx_env, &mut message).map_err(|error| state.fail(error))?;
+        state.host().execute_message(&mut message).map_err(|error| state.fail(error))?;
     if result.stop.is_fatal() {
         return Err(result.stop);
     }
@@ -248,49 +299,59 @@ fn call_inner<T: EvmTypesHost>(
     // gas upfront on this frame. If the call does not succeed (depth/balance failure,
     // child revert or halt) the target is not created, so refund the upfront charge to
     // the reservoir (execution-specs `credit_state_gas_refund`), mirroring CREATE.
-    if new_account_state_gas != 0 && !result.stop.is_success() {
+    if new_account_state_gas != 0 && !result.is_success() {
         gas.refill_reservoir(new_account_state_gas);
     }
+    after(gas, state, &message, &result)?;
     let copy_len = min(return_memory_range.len(), result.output.len());
     unsafe {
         let output = result.output.get_unchecked(..copy_len);
         state.memory().set_unchecked(return_memory_range.start, output);
     }
     state.swap_return_data(&mut result.output);
-    stack.push_u64(result.stop.is_success() as u64)
-}
-
-#[instruction(no_stack_preamble, dynamic_gas)]
-pub fn call(cx: _) -> Result {
-    call_inner(stack, cx.gas, cx.state, MessageKind::Call)
-}
-
-#[instruction(no_stack_preamble, dynamic_gas)]
-pub fn callcode(cx: _) -> Result {
-    call_inner(stack, cx.gas, cx.state, MessageKind::CallCode)
-}
-
-#[instruction(no_stack_preamble, dynamic_gas)]
-pub fn delegatecall(cx: _) -> Result {
-    call_inner(stack, cx.gas, cx.state, MessageKind::DelegateCall)
-}
-
-#[instruction(no_stack_preamble, dynamic_gas)]
-pub fn staticcall(cx: _) -> Result {
-    call_inner(stack, cx.gas, cx.state, MessageKind::StaticCall)
-}
-
-#[instruction(no_stack_preamble, dynamic_gas)]
-pub fn create<const IS_CREATE2: bool>(cx: _) -> Result {
-    create_inner(stack, cx.gas, cx.state, IS_CREATE2)
+    stack.push_u64(result.is_success() as u64)?;
+    // A stop a hook set.
+    state.result()
 }
 
 #[inline(never)]
 fn create_inner<T: EvmTypesHost>(
+    stack: StackMut<'_>,
+    gas: &mut Gas,
+    state: &mut InterpreterState<'_, '_, T>,
+    is_create2: bool,
+) -> Result {
+    create_with(stack, gas, state, is_create2, |_, _, _| Ok(()), |_, _, _, _| Ok(()))
+}
+
+/// Executes `CREATE` or `CREATE2` with hooks around its child message.
+///
+/// This is the body of [`create`], for custom creation instructions that need extra behavior, in
+/// the same shape as [`call_with`].
+///
+/// `before` runs after every charge the opcode makes, the EIP-8037 account-creation state gas
+/// included, and after the forwarded gas is taken from `gas`, right before the child message
+/// executes. It does not run when the opcode refuses the creation before forwarding gas (the
+/// EIP-8037 balance, nonce and depth checks).
+///
+/// `after` runs once the child's gas is merged into `gas` and the account-creation state gas of a
+/// failed creation is refunded, before the return data is set and the created address is pushed.
+/// A fatal child result returns before `after` runs.
+///
+/// Both hooks may charge or credit `gas` or fail the instruction, as in [`call_with`].
+#[inline]
+pub fn create_with<T: EvmTypesHost>(
     mut stack: StackMut<'_>,
     gas: &mut Gas,
     state: &mut InterpreterState<'_, '_, T>,
     is_create2: bool,
+    before: impl FnOnce(&mut Gas, &mut InterpreterState<'_, '_, T>, &mut Message<T>) -> Result,
+    after: impl FnOnce(
+        &mut Gas,
+        &mut InterpreterState<'_, '_, T>,
+        &Message<T>,
+        &MessageResult<T>,
+    ) -> Result,
 ) -> Result {
     require_non_staticcall(state)?;
 
@@ -317,7 +378,7 @@ fn create_inner<T: EvmTypesHost>(
     let current = state.message();
     let caller = current.destination;
     let depth = current.depth.saturating_add(1);
-    let salt = salt.map(|salt| B256::from(salt.to_be_bytes())).unwrap_or_default();
+    let salt = salt.map(B256::from).unwrap_or_default();
 
     // Derive the created contract address once. CREATE needs the creator's (pre-bump) nonce; the
     // caller is the currently-executing contract, already warm and in the access list, so this read
@@ -346,9 +407,14 @@ fn create_inner<T: EvmTypesHost>(
     if state.feature(EvmFeatures::EIP8037) {
         // `caller_info` is always `Some` when EIP-8037 is enabled.
         if let Some(caller_info) = caller_info.as_ref()
-            && (caller_info.balance < value
-                || caller_info.nonce == u64::MAX
-                || depth > state.version().max_call_depth())
+            && create_preaccess_failure(
+                caller_info.balance,
+                caller_info.nonce,
+                value,
+                depth,
+                state.host().initial_call_depth(),
+            )
+            .is_some()
         {
             state.clear_return_data();
             stack.push_u64(0)?;
@@ -357,11 +423,11 @@ fn create_inner<T: EvmTypesHost>(
 
         // The destination is loaded here and made warm. Balance, nonce, and depth pre-access
         // failures return above before the destination is accessed.
-        let features = state.version().features;
         if state
             .host()
-            .target_is_empty_for_new_account_gas(&destination, features)
+            .load_account(&destination, false, false)
             .map_err(|error| state.fail(error))?
+            .is_empty_for_new_account_gas
         {
             gas.spend_state(state.gas_params().create_state_gas())?;
             charged_create_state_gas = true;
@@ -374,7 +440,6 @@ fn create_inner<T: EvmTypesHost>(
     };
     gas.spend(gas_limit)?;
 
-    let tx_env = state.tx();
     let mut message = MessageExt {
         kind,
         depth,
@@ -384,17 +449,18 @@ fn create_inner<T: EvmTypesHost>(
         call_target: destination,
         caller,
         code: Bytecode::new_legacy(input.clone()),
-        input,
+        input: input.into(),
         value,
-        code_address: caller,
+        code_address: destination,
         // CREATE is rejected in a static context (see `require_non_staticcall`).
         caller_is_static: false,
         salt,
         ext: T::MessageExt::default(),
         _non_exhaustive: (),
     };
+    before(gas, state, &mut message)?;
     let mut result =
-        state.host().execute_message(tx_env, &mut message).map_err(|error| state.fail(error))?;
+        state.host().execute_message(&mut message).map_err(|error| state.fail(error))?;
     if result.stop.is_fatal() {
         return Err(result.stop);
     }
@@ -405,17 +471,20 @@ fn create_inner<T: EvmTypesHost>(
     // `created_address == None` — depth, out-of-funds, nonce overflow), no new account leaf is
     // created, so refund the charge to the reservoir via `refill_reservoir` (matching 0→x→0 storage
     // restoration). A successful deployment keeps the charge; an alive target was never charged.
-    let create_failed = result.created_address.is_none() || !result.stop.is_success();
+    let create_failed = result.created_address.is_none() || !result.is_success();
     if charged_create_state_gas && create_failed {
         gas.refill_reservoir(state.gas_params().create_state_gas());
     }
+    after(gas, state, &message, &result)?;
     // EIP-211 exposes CREATE failure data only for REVERT; other failures clear returndata.
-    if result.stop == InstrStop::Revert {
+    if result.stop.is_revert() {
         state.swap_return_data(&mut result.output);
     } else {
         state.clear_return_data();
     }
-    stack.push(result.created_address_for_parent())
+    stack.push(result.created_address_for_parent())?;
+    // A stop a hook set.
+    state.result()
 }
 
 #[instruction(dynamic_gas)]
@@ -452,30 +521,34 @@ pub fn selfdestruct(cx: _, [target]: [Word]) -> Result {
 mod tests {
     use super::*;
     use crate::{
-        ExecutionError, SpecId,
+        BaseEvmConfig, EvmConfig, ExecutionConfig, ExecutionError, SpecId,
         constants::{CALL_DEPTH_LIMIT, MAX_INITCODE_SIZE},
-        interpreter::{MessageResultExt, op},
-        test_utils::{RunConfig, TestHost, push, push_all, run},
+        interpreter::{Interpreter, MessageResultExt, op},
+        test_utils::{
+            RunConfig, TestHost, TestInterpreter, TestTypes, create_code, legacy_bytecode, push,
+            push_all, run,
+        },
         utils::address_to_word,
+        version::OpcodeConfig,
     };
     use alloc::vec::Vec;
     use core::assert_matches;
 
     #[test]
     fn call_opcode() {
-        let target = Address::from([0x22; 20]);
-        let caller = Address::from([0x11; 20]);
+        let target = Address::repeat_byte(0x22);
+        let caller = Address::repeat_byte(0x11);
         let mut host = TestHost::default();
         let mut code = Vec::new();
         push_all(
             &mut code,
             [
-                Word::from(0),
-                Word::from(0),
-                Word::from(0),
-                Word::from(0),
-                Word::from(0),
-                address_to_word(&target),
+                Word::ZERO,
+                Word::ZERO,
+                Word::ZERO,
+                Word::ZERO,
+                Word::ZERO,
+                target.into_word().into(),
                 Word::from(1000),
             ],
         );
@@ -487,7 +560,7 @@ mod tests {
             ..Default::default()
         }));
         assert_matches!(interp.err, InstrStop::Stop);
-        assert_eq!(interp.stack(), [Word::from(1)]);
+        assert_eq!(interp.stack(), [Word::ONE]);
         assert_eq!(host.calls.len(), 1);
         assert_eq!(host.calls[0].kind, MessageKind::Call);
         assert_eq!(host.calls[0].destination, target);
@@ -496,22 +569,10 @@ mod tests {
 
     #[test]
     fn call_propagates_fatal_child_result() {
-        let target = Address::from([0x22; 20]);
+        let target = Address::repeat_byte(0x22);
         let error = ExecutionError::Fatal("child call failed".into());
         let mut host = TestHost { execute_error: Some(error.clone()), ..Default::default() };
-        let mut code = Vec::new();
-        push_all(
-            &mut code,
-            [
-                Word::ZERO,
-                Word::ZERO,
-                Word::ZERO,
-                Word::ZERO,
-                Word::ZERO,
-                address_to_word(&target),
-                Word::from(1000),
-            ],
-        );
+        let mut code = crate::test_utils::call_code(target);
         code.extend([op::CALL, op::STOP]);
 
         let interp = run(RunConfig::new(code).host(&mut host));
@@ -523,18 +584,18 @@ mod tests {
 
     #[test]
     fn call_propagates_static_flag() {
-        let target = Address::from([0x22; 20]);
+        let target = Address::repeat_byte(0x22);
         let mut host = TestHost::default();
         let mut code = Vec::new();
         push_all(
             &mut code,
             [
-                Word::from(0),
-                Word::from(0),
-                Word::from(0),
-                Word::from(0),
                 Word::ZERO,
-                address_to_word(&target),
+                Word::ZERO,
+                Word::ZERO,
+                Word::ZERO,
+                Word::ZERO,
+                target.into_word().into(),
                 Word::from(1000),
             ],
         );
@@ -549,7 +610,7 @@ mod tests {
 
     #[test]
     fn call_too_deep_charges_dynamic_gas() {
-        let target = Address::from([0x22; 20]);
+        let target = Address::repeat_byte(0x22);
         let mut host = TestHost { is_cold: true, is_empty: true, ..Default::default() };
         let mut code = Vec::new();
         push_all(
@@ -559,8 +620,8 @@ mod tests {
                 Word::ZERO,
                 Word::ZERO,
                 Word::ZERO,
-                Word::from(1),
-                address_to_word(&target),
+                Word::ONE,
+                target.into_word().into(),
                 Word::from(1000),
             ],
         );
@@ -612,7 +673,7 @@ mod tests {
 
     #[test]
     fn call_too_deep_charges_pre_spurious_empty_account() {
-        let target = Address::from([0x22; 20]);
+        let target = Address::repeat_byte(0x22);
         let mut host = TestHost { exists: false, is_empty: true, ..Default::default() };
         let mut code = Vec::new();
         push_all(
@@ -623,7 +684,7 @@ mod tests {
                 Word::ZERO,
                 Word::ZERO,
                 Word::ZERO,
-                address_to_word(&target),
+                target.into_word().into(),
                 Word::ZERO,
             ],
         );
@@ -642,7 +703,7 @@ mod tests {
 
     #[test]
     fn call_too_deep_skips_pre_spurious_touched_empty_account_cost() {
-        let target = Address::from([0x22; 20]);
+        let target = Address::repeat_byte(0x22);
         let mut host =
             TestHost { exists: false, is_empty: true, is_touched: true, ..Default::default() };
         let mut code = Vec::new();
@@ -654,7 +715,7 @@ mod tests {
                 Word::ZERO,
                 Word::ZERO,
                 Word::ZERO,
-                address_to_word(&target),
+                target.into_word().into(),
                 Word::ZERO,
             ],
         );
@@ -673,18 +734,18 @@ mod tests {
 
     #[test]
     fn callcode_propagates_static_flag_and_allows_apparent_value() {
-        let code_address = Address::from([0x33; 20]);
+        let code_address = Address::repeat_byte(0x33);
         let mut host = TestHost::default();
         let mut code = Vec::new();
         push_all(
             &mut code,
             [
-                Word::from(0),
-                Word::from(0),
-                Word::from(0),
-                Word::from(0),
+                Word::ZERO,
+                Word::ZERO,
+                Word::ZERO,
+                Word::ZERO,
                 Word::from(7),
-                address_to_word(&code_address),
+                code_address.into_word().into(),
                 Word::from(1000),
             ],
         );
@@ -700,19 +761,19 @@ mod tests {
 
     #[test]
     fn callcode_opcode() {
-        let code_address = Address::from([0x33; 20]);
-        let destination = Address::from([0x11; 20]);
+        let code_address = Address::repeat_byte(0x33);
+        let destination = Address::repeat_byte(0x11);
         let mut host = TestHost::default();
         let mut code = Vec::new();
         push_all(
             &mut code,
             [
-                Word::from(0),
-                Word::from(0),
-                Word::from(0),
-                Word::from(0),
+                Word::ZERO,
+                Word::ZERO,
+                Word::ZERO,
+                Word::ZERO,
                 Word::from(7),
-                address_to_word(&code_address),
+                code_address.into_word().into(),
                 Word::from(1000),
             ],
         );
@@ -723,7 +784,7 @@ mod tests {
             .message(MessageExt { destination, ..Default::default() })
             .gas_limit(20_000));
         assert_matches!(interp.err, InstrStop::Stop);
-        assert_eq!(interp.stack(), [Word::from(1)]);
+        assert_eq!(interp.stack(), [Word::ONE]);
         assert_eq!(host.calls[0].kind, MessageKind::CallCode);
         assert_eq!(host.calls[0].destination, destination);
         assert_eq!(host.calls[0].code_address, code_address);
@@ -732,18 +793,18 @@ mod tests {
 
     #[test]
     fn delegatecall_opcode() {
-        let code_address = Address::from([0x44; 20]);
-        let caller = Address::from([0x55; 20]);
+        let code_address = Address::repeat_byte(0x44);
+        let caller = Address::repeat_byte(0x55);
         let mut host = TestHost::default();
         let mut code = Vec::new();
         push_all(
             &mut code,
             [
-                Word::from(0),
-                Word::from(0),
-                Word::from(0),
-                Word::from(0),
-                address_to_word(&code_address),
+                Word::ZERO,
+                Word::ZERO,
+                Word::ZERO,
+                Word::ZERO,
+                code_address.into_word().into(),
                 Word::from(1000),
             ],
         );
@@ -756,7 +817,7 @@ mod tests {
             ..Default::default()
         }));
         assert_matches!(interp.err, InstrStop::Stop);
-        assert_eq!(interp.stack(), [Word::from(1)]);
+        assert_eq!(interp.stack(), [Word::ONE]);
         assert_eq!(host.calls[0].kind, MessageKind::DelegateCall);
         assert_eq!(host.calls[0].caller, caller);
         assert_eq!(host.calls[0].value, Word::from(9));
@@ -783,17 +844,17 @@ mod tests {
 
     #[test]
     fn staticcall_opcode() {
-        let target = Address::from([0x66; 20]);
+        let target = Address::repeat_byte(0x66);
         let mut host = TestHost::default();
         let mut code = Vec::new();
         push_all(
             &mut code,
             [
-                Word::from(0),
-                Word::from(0),
-                Word::from(0),
-                Word::from(0),
-                address_to_word(&target),
+                Word::ZERO,
+                Word::ZERO,
+                Word::ZERO,
+                Word::ZERO,
+                target.into_word().into(),
                 Word::from(1000),
             ],
         );
@@ -801,7 +862,7 @@ mod tests {
 
         let interp = run(RunConfig::new(code).host(&mut host));
         assert_matches!(interp.err, InstrStop::Stop);
-        assert_eq!(interp.stack(), [Word::from(1)]);
+        assert_eq!(interp.stack(), [Word::ONE]);
         assert_eq!(host.calls[0].kind, MessageKind::StaticCall);
         assert!(host.call_static_flags[0]);
 
@@ -826,7 +887,7 @@ mod tests {
 
     #[test]
     fn create_opcode() {
-        let created = Address::from([0x77; 20]);
+        let created = Address::repeat_byte(0x77);
         let mut host = TestHost {
             execute_result: MessageResultExt {
                 stop: InstrStop::Return,
@@ -836,7 +897,7 @@ mod tests {
             ..Default::default()
         };
         let mut code = Vec::new();
-        push_all(&mut code, [Word::from(0), Word::from(0), Word::from(0)]);
+        push_all(&mut code, [Word::ZERO, Word::ZERO, Word::ZERO]);
         code.extend([op::CREATE, op::STOP]);
 
         let interp = run(RunConfig::new(code).host(&mut host).gas_limit(50_000));
@@ -850,8 +911,7 @@ mod tests {
     fn create_propagates_fatal_child_result() {
         let error = ExecutionError::Fatal("child create failed".into());
         let mut host = TestHost { execute_error: Some(error.clone()), ..Default::default() };
-        let mut code = Vec::new();
-        push_all(&mut code, [Word::ZERO, Word::ZERO, Word::ZERO]);
+        let mut code = create_code();
         code.extend([op::CREATE, op::STOP]);
 
         let interp = run(RunConfig::new(code).host(&mut host).gas_limit(50_000));
@@ -863,7 +923,7 @@ mod tests {
 
     #[test]
     fn create_clears_return_data_on_success() {
-        let created = Address::from([0x77; 20]);
+        let created = Address::repeat_byte(0x77);
         let mut host = TestHost {
             execute_result: MessageResultExt {
                 stop: InstrStop::Return,
@@ -874,12 +934,12 @@ mod tests {
             ..Default::default()
         };
         let mut code = Vec::new();
-        push_all(&mut code, [Word::from(0), Word::from(0), Word::from(0)]);
+        push_all(&mut code, [Word::ZERO, Word::ZERO, Word::ZERO]);
         code.extend([op::CREATE, op::RETURNDATASIZE, op::STOP]);
 
         let interp = run(RunConfig::new(code).host(&mut host).gas_limit(50_000));
         assert_matches!(interp.err, InstrStop::Stop);
-        assert_eq!(interp.stack(), [address_to_word(&created), Word::ZERO]);
+        assert_eq!(interp.stack(), [created.into_word().into(), Word::ZERO]);
     }
 
     #[test]
@@ -893,7 +953,7 @@ mod tests {
             ..Default::default()
         };
         let mut code = Vec::new();
-        push_all(&mut code, [Word::from(0), Word::from(0), Word::from(0)]);
+        push_all(&mut code, [Word::ZERO, Word::ZERO, Word::ZERO]);
         code.extend([op::CREATE, op::RETURNDATASIZE, op::STOP]);
 
         let interp = run(RunConfig::new(code).host(&mut host).gas_limit(50_000));
@@ -904,8 +964,7 @@ mod tests {
     #[test]
     fn create_too_deep_charges_create_gas() {
         let mut host = TestHost::default();
-        let mut code = Vec::new();
-        push_all(&mut code, [Word::ZERO, Word::ZERO, Word::ZERO]);
+        let mut code = create_code();
         code.extend([op::CREATE, op::STOP]);
 
         let interp = run(RunConfig::new(code)
@@ -923,20 +982,24 @@ mod tests {
     fn create_too_deep_clears_return_data_and_skips_destination_read_eip8037() {
         // EIP-8037: a create failing the depth pre-check must not access the destination —
         // the read would leak the address into the EIP-7928 block access list.
+        let caller = Address::repeat_byte(0x11);
         let mut host = TestHost { exists: false, ..Default::default() };
-        let mut code = Vec::new();
-        push_all(&mut code, [Word::ZERO, Word::ZERO, Word::ZERO]);
+        let mut code = create_code();
         code.extend([op::CREATE, op::RETURNDATASIZE, op::STOP]);
 
         let interp = run(RunConfig::new(code)
             .host(&mut host)
             .spec(SpecId::AMSTERDAM)
-            .message(MessageExt { depth: CALL_DEPTH_LIMIT, ..Default::default() })
+            .message(MessageExt {
+                depth: CALL_DEPTH_LIMIT,
+                destination: caller,
+                ..Default::default()
+            })
             .return_data(Bytes::from_static(b"stale"))
             .gas_limit(50_000));
         assert_matches!(interp.err, InstrStop::Stop);
         assert_eq!(interp.stack(), [Word::ZERO, Word::ZERO]);
-        assert!(host.new_account_checks.is_empty());
+        assert_eq!(host.account_loads, [caller]);
     }
 
     #[test]
@@ -954,7 +1017,7 @@ mod tests {
 
     #[test]
     fn create2_opcode() {
-        let created = Address::from([0x88; 20]);
+        let created = Address::repeat_byte(0x88);
         let mut host = TestHost {
             execute_result: MessageResultExt {
                 stop: InstrStop::Return,
@@ -964,7 +1027,7 @@ mod tests {
             ..Default::default()
         };
         let mut code = Vec::new();
-        push_all(&mut code, [Word::from(0), Word::from(0), Word::from(0), Word::from(0)]);
+        push_all(&mut code, [Word::ZERO, Word::ZERO, Word::ZERO, Word::ZERO]);
         code.extend([op::CREATE2, op::STOP]);
 
         let interp = run(RunConfig::new(code).host(&mut host).gas_limit(50_000));
@@ -989,8 +1052,8 @@ mod tests {
 
     #[test]
     fn selfdestruct_opcode() {
-        let contract = Address::from([0x11; 20]);
-        let target = Address::from([0x99; 20]);
+        let contract = Address::repeat_byte(0x11);
+        let target = Address::repeat_byte(0x99);
         let mut host = TestHost::default();
         let mut code = Vec::new();
         push(&mut code, address_to_word(&target));
@@ -1003,5 +1066,198 @@ mod tests {
         }));
         assert_matches!(interp.err, InstrStop::SelfDestruct);
         assert_eq!(host.selfdestructs, [(contract, target, false)]);
+    }
+
+    const HOOKED_CALL: u8 = 0x0c;
+    const HOOKED_CREATE: u8 = 0x0d;
+    const KEPT_GAS: u64 = 1_000;
+    const AFTER_FEE: u64 = 7;
+
+    // Keeps `KEPT_GAS` of the forwarded gas in the caller and charges `AFTER_FEE` after a
+    // successful child; a failed child fails the instruction.
+    #[instruction(no_stack_preamble, hooked)]
+    fn hooked_call(cx: _) -> Result {
+        call_with(
+            stack,
+            cx.gas,
+            cx.state,
+            MessageKind::Call,
+            |gas, _, message| {
+                message.gas_limit -= KEPT_GAS;
+                gas.erase_cost(KEPT_GAS);
+                Ok(())
+            },
+            |gas, _, _, result| {
+                if result.is_success() { gas.spend(AFTER_FEE) } else { Err(InstrStop::Revert) }
+            },
+        )
+    }
+
+    #[instruction(no_stack_preamble, hooked)]
+    fn hooked_create(cx: _) -> Result {
+        create_with(
+            stack,
+            cx.gas,
+            cx.state,
+            false,
+            |gas, _, message| {
+                message.gas_limit -= KEPT_GAS;
+                gas.erase_cost(KEPT_GAS);
+                Ok(())
+            },
+            |gas, _, _, _| gas.spend(AFTER_FEE),
+        )
+    }
+
+    struct HookedConfig;
+
+    impl EvmConfig<TestTypes> for HookedConfig {
+        const BASE_SPEC_ID: SpecId = SpecId::AMSTERDAM;
+        const OPCODE_CONFIG: &'static OpcodeConfig<TestTypes> = &hooked_opcode_config();
+    }
+
+    const fn hooked_opcode_config() -> OpcodeConfig<TestTypes> {
+        let mut config =
+            OpcodeConfig::<TestTypes>::base::<BaseEvmConfig<{ SpecId::AMSTERDAM as u32 }>>();
+        config.set_instruction::<hooked_call<TestTypes>>(HOOKED_CALL, config.static_gas(op::CALL));
+        config.set_instruction::<hooked_create<TestTypes>>(
+            HOOKED_CREATE,
+            config.static_gas(op::CREATE),
+        );
+        config
+    }
+
+    fn run_hooked(config: RunConfig<'_>) -> TestInterpreter {
+        let RunConfig { code, host, tx_env, message, gas_limit, return_data, .. } = config;
+        let message = Message::<TestTypes> { code: legacy_bytecode(code), gas_limit, ..message };
+        let mut inner = Interpreter::<TestTypes>::new(&message);
+        *inner.return_data_mut() = return_data;
+        let mut default_host = TestHost::default();
+        let host = host.unwrap_or(&mut default_host);
+        host.tx_env = tx_env;
+        host.spec_id = SpecId::AMSTERDAM;
+        host.execution_config = ExecutionConfig::<TestTypes>::for_config::<HookedConfig>();
+        let err = inner.run(host).unwrap();
+        let (stack, stack_len, gas, memory, output) = inner.into_parts();
+        TestInterpreter { stack, stack_len, gas, memory, output, err, execution_error: None }
+    }
+
+    fn call_code(opcode: u8, value: u64) -> Vec<u8> {
+        let mut code = Vec::new();
+        push_all(
+            &mut code,
+            [
+                Word::ZERO,
+                Word::ZERO,
+                Word::ZERO,
+                Word::ZERO,
+                Word::from(value),
+                Address::repeat_byte(0x22).into_word().into(),
+                Word::from(5_000),
+            ],
+        );
+        code.extend([opcode, op::STOP]);
+        code
+    }
+
+    #[test]
+    fn call_with_hooks_adjust_child_and_caller_gas() {
+        let mut base_host = TestHost::default();
+        let base = run_hooked(
+            RunConfig::new(call_code(op::CALL, 0)).host(&mut base_host).gas_limit(30_000),
+        );
+        let mut host = TestHost::default();
+        let hooked =
+            run_hooked(RunConfig::new(call_code(HOOKED_CALL, 0)).host(&mut host).gas_limit(30_000));
+
+        assert_matches!(base.err, InstrStop::Stop);
+        assert_matches!(hooked.err, InstrStop::Stop);
+        assert_eq!(hooked.stack(), [Word::ONE]);
+        assert_eq!(host.calls.len(), 1);
+        assert_eq!(host.calls[0].gas_limit, base_host.calls[0].gas_limit - KEPT_GAS);
+        assert_eq!(hooked.gas_remaining(), base.gas_remaining() + KEPT_GAS - AFTER_FEE);
+    }
+
+    #[test]
+    fn call_with_before_runs_after_new_account_state_gas() {
+        // A value call to an empty account charges EIP-8037 new-account state gas before the
+        // forward; `before` sees the child message built after that charge.
+        let mut base_host = TestHost { is_empty: true, ..Default::default() };
+        let base = run_hooked(
+            RunConfig::new(call_code(op::CALL, 1)).host(&mut base_host).gas_limit(200_000),
+        );
+        let mut host = TestHost { is_empty: true, ..Default::default() };
+        let hooked = run_hooked(
+            RunConfig::new(call_code(HOOKED_CALL, 1)).host(&mut host).gas_limit(200_000),
+        );
+
+        assert_matches!(hooked.err, InstrStop::Stop);
+        assert_eq!(host.calls[0].gas_limit, base_host.calls[0].gas_limit - KEPT_GAS);
+        assert_eq!(hooked.gas.state_gas_spent(), base.gas.state_gas_spent());
+        assert_ne!(hooked.gas.state_gas_spent(), 0);
+        assert_eq!(hooked.gas_remaining(), base.gas_remaining() + KEPT_GAS - AFTER_FEE);
+    }
+
+    #[test]
+    fn call_with_after_can_fail_the_instruction() {
+        let mut host = TestHost {
+            execute_result: MessageResultExt { stop: InstrStop::Revert, ..Default::default() },
+            ..Default::default()
+        };
+        let interp =
+            run_hooked(RunConfig::new(call_code(HOOKED_CALL, 0)).host(&mut host).gas_limit(30_000));
+
+        assert_matches!(interp.err, InstrStop::Revert);
+        assert!(interp.stack().is_empty());
+        assert_eq!(host.calls.len(), 1);
+    }
+
+    #[test]
+    fn create_with_hooks_adjust_child_and_caller_gas() {
+        let created = Address::repeat_byte(0x77);
+        let execute_result = MessageResultExt {
+            stop: InstrStop::Return,
+            created_address: Some(created),
+            ..MessageResultExt::default()
+        };
+        let mut code = create_code();
+        let mut base_code = code.clone();
+        base_code.extend([op::CREATE, op::STOP]);
+        code.extend([HOOKED_CREATE, op::STOP]);
+
+        let mut base_host = TestHost {
+            execute_result: execute_result.clone(),
+            is_empty: true,
+            ..Default::default()
+        };
+        let base = run_hooked(RunConfig::new(base_code).host(&mut base_host).gas_limit(500_000));
+        let mut host = TestHost { execute_result, is_empty: true, ..Default::default() };
+        let hooked = run_hooked(RunConfig::new(code).host(&mut host).gas_limit(500_000));
+
+        assert_matches!(hooked.err, InstrStop::Stop);
+        assert_eq!(hooked.stack(), [address_to_word(&created)]);
+        assert_eq!(host.calls[0].gas_limit, base_host.calls[0].gas_limit - KEPT_GAS);
+        assert_eq!(hooked.gas.state_gas_spent(), base.gas.state_gas_spent());
+        assert_eq!(hooked.gas_remaining(), base.gas_remaining() + KEPT_GAS - AFTER_FEE);
+    }
+
+    #[test]
+    fn create_with_skips_hooks_when_creation_is_refused_before_forward() {
+        let mut code = create_code();
+        let mut base_code = code.clone();
+        base_code.extend([op::CREATE, op::STOP]);
+        code.extend([HOOKED_CREATE, op::STOP]);
+        let message = MessageExt { depth: CALL_DEPTH_LIMIT, ..Default::default() };
+
+        let base =
+            run_hooked(RunConfig::new(base_code).message(message.clone()).gas_limit(500_000));
+        let mut host = TestHost::default();
+        let hooked =
+            run_hooked(RunConfig::new(code).host(&mut host).message(message).gas_limit(500_000));
+
+        assert_matches!(hooked.err, InstrStop::Stop);
+        assert_eq!(hooked.stack(), [Word::ZERO]);
+        assert!(host.calls.is_empty());
+        assert_eq!(hooked.gas_remaining(), base.gas_remaining());
     }
 }

@@ -43,7 +43,6 @@ pub fn mcopy(cx: _, [dst, src, len]: [Word]) -> Result {
 mod tests {
     use crate::{
         ExecutionConfig, SpecId, Version,
-        env::TxEnvExt,
         interpreter::{InstrStop, Interpreter, MessageExt, Word, op},
         test_utils::{RunConfig, TestHost, TestTypes, legacy_bytecode, push, run, run_stack},
         version::GasId,
@@ -86,7 +85,7 @@ mod tests {
         assert_eq!(interp.stack(), [Word::from(64)]);
         assert_eq!(interp.memory(38, 2), [0xfe, 0xed]);
 
-        let interp = run_stack([Word::MAX, Word::from(0)], op::MSTORE);
+        let interp = run_stack([Word::MAX, Word::ZERO], op::MSTORE);
         assert_matches!(interp.err, InstrStop::InvalidOperandOOG);
     }
 
@@ -101,10 +100,9 @@ mod tests {
         code.push(op::MSTORE);
         code.push(op::STOP);
 
-        let tx_env = TxEnvExt::default();
         let message =
             MessageExt { gas_limit: 10_000, code: legacy_bytecode(code), ..MessageExt::default() };
-        let mut interp = Interpreter::<TestTypes>::new(&tx_env, &message);
+        let mut interp = Interpreter::<TestTypes>::new(&message);
         let mut host = TestHost { execution_config: config, ..TestHost::default() };
         let err = interp.run(&mut host).unwrap();
 
@@ -123,10 +121,9 @@ mod tests {
         code.push(op::MSTORE);
         code.push(op::STOP);
 
-        let tx_env = TxEnvExt::default();
         let message =
             MessageExt { gas_limit: 17, code: legacy_bytecode(code), ..MessageExt::default() };
-        let mut interp = Interpreter::<TestTypes>::new(&tx_env, &message);
+        let mut interp = Interpreter::<TestTypes>::new(&message);
         let mut host = TestHost { execution_config: config, ..TestHost::default() };
         let err = interp.run(&mut host).unwrap();
 
@@ -149,7 +146,7 @@ mod tests {
         assert_eq!(interp.memory(4, 1), [0xab]);
         assert_eq!(interp.stack()[0] >> 248, Word::from(0xab));
 
-        let interp = run_stack([Word::MAX, Word::from(0)], op::MSTORE8);
+        let interp = run_stack([Word::MAX, Word::ZERO], op::MSTORE8);
         assert_matches!(interp.err, InstrStop::InvalidOperandOOG);
     }
 
@@ -191,7 +188,7 @@ mod tests {
 
         let mut code = Vec::new();
         push(&mut code, 0);
-        push(&mut code, Word::from(1));
+        push(&mut code, Word::ONE);
         push(&mut code, 0);
         code.push(op::MCOPY);
         code.push(op::MSIZE);
@@ -200,10 +197,10 @@ mod tests {
         assert_matches!(interp.err, InstrStop::Stop);
         assert_eq!(interp.stack(), [0]);
 
-        let interp = run_stack([Word::MAX, Word::MAX, Word::from(0)], op::MCOPY);
+        let interp = run_stack([Word::MAX, Word::MAX, Word::ZERO], op::MCOPY);
         assert_matches!(interp.err, InstrStop::Stop);
 
-        let interp = run_stack([Word::MAX, Word::from(0), Word::from(1)], op::MCOPY);
+        let interp = run_stack([Word::MAX, Word::ZERO, Word::ONE], op::MCOPY);
         assert_matches!(interp.err, InstrStop::InvalidOperandOOG);
     }
 

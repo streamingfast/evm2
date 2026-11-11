@@ -160,7 +160,7 @@ impl GasTracker {
     /// Creates a gas tracker with `limit` execution gas.
     #[inline]
     pub const fn new(limit: u64) -> Self {
-        Self::from_parts(limit, limit, 0)
+        Self::new_with_execution_gas_and_reservoir(limit, 0)
     }
 
     /// Creates a gas tracker with execution gas and a state gas reservoir.
@@ -265,6 +265,16 @@ impl GasTracker {
         self.state_gas_spilled
     }
 
+    /// Returns the remaining gas plus the state gas drawn from it, which is the remaining gas had
+    /// the reservoir covered every state charge.
+    ///
+    /// The difference between two readings is the execution gas charged in between: a spill of
+    /// state gas into the remaining gas cancels out, as does a refill of it.
+    #[inline]
+    pub const fn remaining_excluding_state_spill(&self) -> u64 {
+        self.remaining.saturating_add(self.state_gas_spilled)
+    }
+
     /// Adds `delta` to the spilled state gas, saturating.
     ///
     /// Used to merge a successful child frame's spilled state gas into this
@@ -339,7 +349,7 @@ impl GasTracker {
     #[inline]
     pub fn spend_state(&mut self, cost: u64) -> Result {
         if self.reservoir >= cost {
-            self.state_gas_spent = self.state_gas_spent.saturating_add(cost as i64);
+            self.add_state_gas_spent(cost as i64);
             self.reservoir -= cost;
             return Ok(());
         }
@@ -347,8 +357,8 @@ impl GasTracker {
         let spill = cost - self.reservoir;
 
         self.spend(spill)?;
-        self.state_gas_spent = self.state_gas_spent.saturating_add(cost as i64);
-        self.state_gas_spilled = self.state_gas_spilled.saturating_add(spill);
+        self.add_state_gas_spent(cost as i64);
+        self.add_state_gas_spilled(spill);
         self.reservoir = 0;
         Ok(())
     }
@@ -384,7 +394,7 @@ impl GasTracker {
             .reservoir
             .saturating_add_signed(self.state_gas_spent)
             .saturating_sub(self.state_gas_spilled);
-        self.remaining = self.remaining.saturating_add(self.state_gas_spilled);
+        self.remaining = self.remaining_excluding_state_spill();
         self.state_gas_spent = 0;
         self.state_gas_spilled = 0;
     }
@@ -459,7 +469,7 @@ impl GasTracker {
     ///   revert/halt the child's state changes roll back, so it contributes none.
     #[inline]
     pub const fn merge_child_gas(&mut self, child: Self, stop: InstrStop) {
-        if stop.is_success() || stop.is_revert() {
+        if stop.is_success() || stop.is_frame_revert() {
             self.erase_cost(child.remaining);
         }
         if stop.is_success() {
@@ -627,6 +637,13 @@ impl Gas {
     #[inline]
     pub const fn state_gas_spilled(&self) -> u64 {
         self.tracker.state_gas_spilled()
+    }
+
+    /// Returns the remaining gas plus the state gas drawn from it.
+    /// See [`GasTracker::remaining_excluding_state_spill`].
+    #[inline]
+    pub const fn remaining_excluding_state_spill(&self) -> u64 {
+        self.tracker.remaining_excluding_state_spill()
     }
 
     /// Adds `delta` to the spilled state gas, saturating.
@@ -833,6 +850,24 @@ mod tests {
     }
 
     #[test]
+    fn test_remaining_excluding_state_spill() {
+        let mut gas = Gas::new_with_execution_gas_and_reservoir(1000, 500);
+        assert_eq!(gas.remaining_excluding_state_spill(), 1000);
+
+        // A charge the reservoir covers and a spill into the remaining gas do not move it.
+        assert!(gas.spend_state(300).is_ok());
+        assert!(gas.spend_state(500).is_ok());
+        assert_eq!((gas.remaining(), gas.state_gas_spilled()), (700, 300));
+        assert_eq!(gas.remaining_excluding_state_spill(), 1000);
+
+        // Execution gas does, and a refill of the spill does not.
+        assert!(gas.spend(100).is_ok());
+        assert_eq!(gas.remaining_excluding_state_spill(), 900);
+        gas.refill_reservoir(300);
+        assert_eq!(gas.remaining_excluding_state_spill(), 900);
+    }
+
+    #[test]
     fn test_rollback_state_gas_no_spill() {
         // Pure-reservoir spend: unwind restores the reservoir, leaving execution gas alone.
         let mut gas = Gas::new_with_execution_gas_and_reservoir(1000, 500);
@@ -924,11 +959,11 @@ mod tests {
     fn sibling_refill_restores_parent_regular_gas() {
         const STATE_GAS: u64 = 200;
         const CHILD_GAS: u64 = 500;
-        let mut parent = GasTracker::from_parts(1_000, 1_000, 0);
+        let mut parent = GasTracker::new(1_000);
 
         // A's state creation spills into execution gas and is merged into P.
         parent.spend(CHILD_GAS).unwrap();
-        let mut child_a = GasTracker::from_parts(CHILD_GAS, CHILD_GAS, 0);
+        let mut child_a = GasTracker::new(CHILD_GAS);
         child_a.spend_state(STATE_GAS).unwrap();
         child_a.settle_gas(InstrStop::Stop);
         parent.merge_child_gas(child_a, InstrStop::Stop);
@@ -939,7 +974,8 @@ mod tests {
 
         // B clears A's slot, with no local spill counter to restore.
         parent.spend(CHILD_GAS).unwrap();
-        let mut child_b = GasTracker::from_parts(CHILD_GAS, CHILD_GAS, parent.reservoir());
+        let mut child_b =
+            GasTracker::new_with_execution_gas_and_reservoir(CHILD_GAS, parent.reservoir());
         child_b.refill_reservoir(STATE_GAS);
         assert_eq!(child_b.reservoir(), STATE_GAS);
         assert_eq!(child_b.state_gas_spilled(), 0);

@@ -1,16 +1,21 @@
 use crate::{
-    BaseEvmConfigSelector, DatabaseError, EvmFeatures, EvmTypesHost, ExecutionConfig, SpecId,
+    BaseEvmConfigSelector, BaseEvmTypes, DatabaseError, EvmFeatures, EvmTypesHost, ExecutionConfig,
+    SpecId, TxResult, TxResultExt,
     bytecode::Bytecode,
     constants::CALL_DEPTH_LIMIT,
     env::{BlockEnv, BlockEnvExt, TxEnv, TxEnvExt},
-    evm::{AccountLoad, SLoad, SStore, SelfDestructResult},
+    ethereum::{RecoveredTxEnvelope, TxEnvelope},
+    evm::{AccountLoad, SLoad, SStore, SelfDestructResult, StorageSlot, Tracked},
     interpreter::{
         Gas, GasTracker, Host, InstrStop, Interpreter, Memory, Message, MessageExt, MessageKind,
         MessageResult, MessageResultExt, StackBacking, Word, op,
     },
+    registry::{HandlerResult, TxRequest},
     storage_key::{StorageKey, StorageKeyMap},
+    utils::address_to_word,
 };
 use alloc::{borrow::Cow, boxed::Box, vec::Vec};
+use alloy_consensus::{TxLegacy, transaction::Recovered};
 use alloy_primitives::{Address, B256, Bytes, Log};
 use core::{assert_matches, ops::Range};
 
@@ -35,6 +40,7 @@ pub(crate) struct TestHost {
     pub(crate) spec_id: SpecId,
     pub(crate) execution_config: ExecutionConfig<TestTypes>,
     pub(crate) block: BlockEnv<TestTypes>,
+    pub(crate) tx_env: TxEnv<TestTypes>,
     pub(crate) code_hash: B256,
     pub(crate) code: Bytes,
     pub(crate) exists: bool,
@@ -53,7 +59,7 @@ pub(crate) struct TestHost {
     pub(crate) calls: Vec<Message<TestTypes>>,
     pub(crate) call_static_flags: Vec<bool>,
     pub(crate) selfdestructs: Vec<(Address, Address, bool)>,
-    pub(crate) new_account_checks: Vec<Address>,
+    pub(crate) account_loads: Vec<Address>,
 }
 
 impl Default for TestHost {
@@ -64,6 +70,7 @@ impl Default for TestHost {
                 SpecId::OSAKA,
             ),
             block: BlockEnvExt::default(),
+            tx_env: TxEnvExt::default(),
             code_hash: B256::ZERO,
             code: Bytes::new(),
             exists: true,
@@ -85,7 +92,7 @@ impl Default for TestHost {
             calls: Vec::new(),
             call_static_flags: Vec::new(),
             selfdestructs: Vec::new(),
-            new_account_checks: Vec::new(),
+            account_loads: Vec::new(),
         }
     }
 }
@@ -103,6 +110,14 @@ impl Host<TestTypes> for TestHost {
         &self.block
     }
 
+    fn tx_env(&mut self) -> &TxEnv<TestTypes> {
+        &self.tx_env
+    }
+
+    fn initial_call_depth(&self) -> u16 {
+        0
+    }
+
     fn load_account(
         &mut self,
         address: &Address,
@@ -112,6 +127,7 @@ impl Host<TestTypes> for TestHost {
         if skip_cold_load && self.is_cold {
             return Err(InstrStop::OutOfGas.into());
         }
+        self.account_loads.push(*address);
         Ok(AccountLoad {
             balance: address.into_word().into(),
             nonce: 0,
@@ -121,23 +137,19 @@ impl Host<TestTypes> for TestHost {
             } else {
                 Bytecode::default()
             },
-            exists: self.exists,
             is_empty: self.is_empty,
+            is_empty_for_new_account_gas: if self
+                .execution_config
+                .version()
+                .feature(EvmFeatures::EIP161)
+            {
+                !self.exists || self.is_empty
+            } else {
+                !self.exists && !self.is_touched
+            },
             is_cold: self.is_cold,
             _non_exhaustive: (),
         })
-    }
-
-    fn target_is_empty_for_new_account_gas(
-        &mut self,
-        address: &Address,
-        features: EvmFeatures,
-    ) -> Result<bool, DatabaseError> {
-        self.new_account_checks.push(*address);
-        if features.contains(EvmFeatures::EIP161) {
-            return Ok(!self.exists || self.is_empty);
-        }
-        Ok(!self.exists && !self.is_touched)
     }
 
     fn block_hash(&mut self, number: &Word) -> Result<B256, DatabaseError> {
@@ -204,7 +216,6 @@ impl Host<TestTypes> for TestHost {
 
     fn execute_message(
         &mut self,
-        _tx_env: &TxEnv<TestTypes>,
         message: &mut Message<TestTypes>,
     ) -> Result<MessageResult<TestTypes>, crate::ExecutionError> {
         // Mimics the depth limit enforced by the real host.
@@ -331,20 +342,29 @@ impl Default for RunConfig<'_> {
             host: None,
             spec_id: SpecId::OSAKA,
             tx_env: TxEnvExt::default(),
-            message: MessageExt { gas_limit: 10_000, ..MessageExt::default() },
+            message: test_message(),
             gas_limit: 10_000,
             return_data: Bytes::new(),
         }
     }
 }
 
+pub(crate) fn test_message() -> Message<TestTypes> {
+    MessageExt { gas_limit: 10_000, ..MessageExt::default() }
+}
+
+pub(crate) fn test_host(block: BlockEnv<TestTypes>) -> TestHost {
+    TestHost { block, ..TestHost::default() }
+}
+
 pub(crate) fn run(config: RunConfig<'_>) -> TestInterpreter {
     let RunConfig { code, host, spec_id, tx_env, message, gas_limit, return_data } = config;
     let message = Message::<TestTypes> { code: legacy_bytecode(code), gas_limit, ..message };
-    let mut inner = Interpreter::<TestTypes>::new(&tx_env, &message);
+    let mut inner = Interpreter::<TestTypes>::new(&message);
     *inner.return_data_mut() = return_data;
     let mut default_host = TestHost::default();
     let host = host.unwrap_or(&mut default_host);
+    host.tx_env = tx_env;
     host.spec_id = spec_id;
     host.execution_config = ExecutionConfig::for_base_spec::<BaseEvmConfigSelector>(spec_id);
     let (err, execution_error) = match inner.run(host) {
@@ -441,13 +461,82 @@ pub(crate) fn push_all<T: ToWord, const N: usize>(code: &mut Vec<u8>, values: [T
 }
 
 pub(crate) fn push_address(code: &mut Vec<u8>, address: &Address) {
-    push(code, Word::from_be_slice(address.as_slice()));
+    push(code, address_to_word(address));
 }
 
 pub(crate) fn neg(value: u64) -> Word {
     Word::ZERO.wrapping_sub(Word::from(value))
 }
 
+/// Calls `target` through `call_op` with memory 0..32 as input and returns its 32-byte output.
+pub(crate) fn memory_input_call_code(target: Address, call_op: u8) -> Vec<u8> {
+    let mut code = Vec::new();
+    push_all(&mut code, [Word::from_be_bytes([0xaa; 32]), Word::ZERO]);
+    code.push(op::MSTORE);
+    push_all(
+        &mut code,
+        [
+            Word::from(32),
+            Word::from(32),
+            Word::from(32),
+            Word::ZERO,
+            Word::ZERO,
+            address_to_word(&target),
+            Word::from(50_000),
+        ],
+    );
+    code.extend([call_op, op::POP]);
+    push_all(&mut code, [Word::from(32), Word::from(32)]);
+    code.push(op::RETURN);
+    code
+}
+
 pub(crate) fn legacy_bytecode(code: impl Into<Vec<u8>>) -> Bytecode {
     Bytecode::new_legacy(Bytes::from(code.into()))
+}
+
+pub(crate) fn test_tx(value: u64) -> RecoveredTxEnvelope {
+    Recovered::new_unchecked(
+        TxEnvelope::Legacy(TxLegacy { nonce: value, ..TxLegacy::default() }),
+        Address::ZERO,
+    )
+}
+
+pub(crate) fn handle_test_tx(
+    req: TxRequest<'_, '_, BaseEvmTypes, TxLegacy>,
+) -> HandlerResult<TxResult> {
+    let _ = req.host.spec_id();
+    Ok(TxResultExt { status: true, total_gas_spent: req.tx.nonce + 1, ..TxResultExt::default() })
+}
+
+/// Appends code that returns the word at the top of the stack as the frame output.
+pub(crate) fn return_top_word(code: &mut Vec<u8>) {
+    code.extend([op::PUSH0, op::MSTORE, op::PUSH1, 32, op::PUSH0, op::RETURN]);
+}
+
+pub(crate) fn storage_slot(original: Word, current: Word) -> StorageSlot {
+    StorageSlot { value: Tracked::from_parts(original, current), ..Default::default() }
+}
+
+pub(crate) fn call_code(target: Address) -> Vec<u8> {
+    let mut code = Vec::new();
+    push_all(
+        &mut code,
+        [
+            Word::ZERO,
+            Word::ZERO,
+            Word::ZERO,
+            Word::ZERO,
+            Word::ZERO,
+            address_to_word(&target),
+            Word::from(1000),
+        ],
+    );
+    code
+}
+
+pub(crate) fn create_code() -> Vec<u8> {
+    let mut code = Vec::new();
+    push_all(&mut code, [Word::ZERO, Word::ZERO, Word::ZERO]);
+    code
 }

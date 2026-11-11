@@ -7,11 +7,11 @@ use std::{
 /// Environment variable for the downloaded fixture root.
 pub(crate) const TEST_FIXTURES_ENV: &str = "EVM2_TEST_FIXTURES";
 
-/// Generic EEST stable selector.
+/// Environment variable for selecting stable EEST fixtures instead of develop.
 pub(crate) const EEST_STABLE_ENV: &str = "EVM2_EEST_STABLE";
 
-/// Selector for devnet-only runs, where the setup script skips the legacy fixtures.
-pub(crate) const DEVNET_ONLY_ENV: &str = "EVM2_STATETEST_DEVNET_ONLY";
+/// Selector for execution-specs-only runs, where the setup script skips the legacy fixtures.
+pub(crate) const EEST_ONLY_ENV: &str = "EVM2_STATETEST_EEST_ONLY";
 
 /// Repo-relative fixture root used by the setup script and CI.
 pub(crate) const DEFAULT_FIXTURES_PATH: &str = "test-fixtures";
@@ -73,4 +73,11 @@ pub(crate) fn apply_subdir_to_roots(roots: &mut Vec<TestRoot>, name: &str) {
 /// Resolves a path against the workspace root if it is relative.
 pub(crate) fn workspace_relative(path: PathBuf) -> PathBuf {
     if path.is_absolute() { path } else { workspace_root().join(path) }
+}
+
+/// Returns the explicit test root in the `root_env` variable, with the `subdir_env` filter applied.
+pub(crate) fn explicit_root_from_env(root_env: &str, subdir_env: &str) -> Option<PathBuf> {
+    let mut root = workspace_relative(env::var_os(root_env)?.into());
+    apply_subdir(&mut root, subdir_env);
+    Some(root)
 }

@@ -1,9 +1,9 @@
 use super::{GasTracker, InstrStop, Message, Result, Word};
 use crate::{
-    BaseEvmTypes, DatabaseError, EvmFeatures, EvmTypesHost, ExecutionConfig, ExecutionError,
-    HostError, SpecId,
+    BaseEvmTypes, DatabaseError, EvmTypesHost, ExecutionConfig, ExecutionError, HostError, SpecId,
     env::{BlockEnv, TxEnv},
     evm::{AccountLoad, SLoad, SStore, SelfDestructResult},
+    utils::address_to_word,
 };
 use alloc::borrow::Cow;
 use alloy_primitives::{Address, B256, Bytes};
@@ -61,7 +61,7 @@ impl<E> MessageResultExt<E> {
     pub fn created_address_for_parent(&self) -> Word {
         self.created_address
             .filter(|_| self.stop.is_success())
-            .map(|address| Word::from_be_slice(address.as_slice()))
+            .map(|address| address_to_word(&address))
             .unwrap_or_default()
     }
 
@@ -71,7 +71,6 @@ impl<E> MessageResultExt<E> {
         if self.gas.refunded() <= 0 {
             return 0;
         }
-        let max_refund_quotient = if max_refund_quotient == 0 { 1 } else { max_refund_quotient };
         // EIP-8037: the unused state-gas reservoir is reimbursed to the caller, so it
         // is not part of the gas actually spent. The EIP-3529 refund cap is a fraction
         // of the gas the transaction truly consumed, so the reservoir must be excluded
@@ -118,7 +117,8 @@ pub trait Host<T: EvmTypesHost> {
     /// Returns the active execution configuration.
     ///
     /// The interpreter keeps a reference to the returned version for the whole run, so the host
-    /// must not replace or mutate it while the interpreter runs.
+    /// must not replace or mutate it while the interpreter runs. An inspected run reads the config
+    /// again when its inspector changes the opcodes it steps.
     fn execution_config(&self) -> &ExecutionConfig<T>;
 
     /// Returns the block environment.
@@ -127,6 +127,19 @@ pub trait Host<T: EvmTypesHost> {
     /// must keep it at a stable address and unchanged while the interpreter runs.
     fn block_env(&mut self) -> &BlockEnv<T>;
 
+    /// Returns the transaction environment.
+    ///
+    /// Compiled code keeps a pointer to the returned environment for the whole run, so the host
+    /// must keep it at a stable address while the interpreter runs.
+    fn tx_env(&mut self) -> &TxEnv<T>;
+
+    /// Returns the inspector-visible depth of top-level messages.
+    ///
+    /// The call depth limit and the nested-create nonce check are measured from this depth, and
+    /// inspectors compare against it to find the top-level message. It should be at most
+    /// `u16::MAX - CALL_DEPTH_LIMIT - 1` so the deepest message stays representable.
+    fn initial_call_depth(&self) -> u16;
+
     /// Loads account information.
     fn load_account(
         &mut self,
@@ -134,13 +147,6 @@ pub trait Host<T: EvmTypesHost> {
         load_code: bool,
         skip_cold_load: bool,
     ) -> Result<AccountLoad, HostError>;
-
-    /// Returns whether an account is empty/non-existent for new-account gas checks.
-    fn target_is_empty_for_new_account_gas(
-        &mut self,
-        address: &Address,
-        features: EvmFeatures,
-    ) -> Result<bool, DatabaseError>;
 
     /// Returns a historical block hash.
     fn block_hash(&mut self, number: &Word) -> Result<B256, DatabaseError>;
@@ -177,7 +183,6 @@ pub trait Host<T: EvmTypesHost> {
     /// Executes a message inside this host.
     fn execute_message(
         &mut self,
-        tx_env: &TxEnv<T>,
         message: &mut Message<T>,
     ) -> Result<MessageResult<T>, ExecutionError>;
 
@@ -205,6 +210,5 @@ mod tests {
         assert_eq!(result.final_refund(100, 2), 40);
         assert_eq!(result.final_refund(100, 5), 16);
         assert_eq!(result.final_refund(100, 1), 60);
-        assert_eq!(result.final_refund(100, 0), 60);
     }
 }

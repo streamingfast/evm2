@@ -34,9 +34,9 @@
 //! 1. **Accepted overlay**: transaction-boundary state accepted by prior commits. It shadows the
 //!    wrapped database and is visible to later transactions executed by the same [`Evm`].
 //! 2. **Transaction scratch**: writes, warm-access state, transient storage, journal entries,
-//!    touched accounts, selfdestruct markers, and logs for the currently executing transaction. It
-//!    is cleared after `commit`, `commit_to`, `commit_with`, `discard`, `discard_with`, or `detach`
-//!    while retaining capacity where possible.
+//!    touched and selfdestructed account flags, and logs for the currently executing transaction.
+//!    It is cleared after `commit`, `commit_to`, `commit_with`, `discard`, `discard_with`, or
+//!    `detach` while retaining capacity where possible.
 //! 3. **Block accumulator**: optional block-level state output. It coalesces committed transaction
 //!    writes and keeps block-boundary originals.
 //!
@@ -120,11 +120,11 @@ use crate::{
     DatabaseError, EvmConfigSelector, EvmTypes, EvmTypesHost, ExecutionConfig, ExecutionError,
     HostError, LoadError, PrecompileError, PrecompileHalt, SpecId,
     bytecode::Bytecode,
-    constants::EIP7708_TRANSFER_TOPIC,
+    constants::{CALL_DEPTH_LIMIT, EIP7708_TRANSFER_TOPIC},
     env::{BlockEnv, TxEnv},
     interpreter::{
-        Gas, GasTracker, Host, InstrStop, Interpreter, InterpreterPool, Message, MessageKind,
-        MessageResult, MessageResultExt, Word,
+        Gas, GasTracker, Host, InstrStop, Interpreter, InterpreterPool, Memory, Message,
+        MessageKind, MessageResult, MessageResultExt, Word, create_preaccess_failure,
     },
     registry::{HandlerResult, TxRegistry},
     trustme,
@@ -133,10 +133,10 @@ use crate::{
 use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec, vec::Vec};
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::eip2718::Typed2718;
-use alloy_primitives::{Address, B256, Bytes, Log, LogData};
-#[cfg(feature = "async")]
-use core::future::Future;
+use alloy_primitives::{Address, B256, Bytes, Log};
 use core::ptr::NonNull;
+#[cfg(feature = "async")]
+use core::{any::TypeId, future::Future};
 use derive_where::derive_where;
 
 #[cfg(feature = "async")]
@@ -195,11 +195,22 @@ pub trait InterpreterRunner<T: EvmTypesHost>: core::fmt::Debug + Send + Sync + '
     ///
     /// Record execution errors with [`Interpreter::fail`]; the EVM extracts them after this
     /// method returns.
+    ///
+    /// The EVM calls this only while [`Self::supports`] holds for the active execution config;
+    /// other callers must check it first.
     fn run<'frame, 'host>(
         &self,
         interpreter: &mut Interpreter<'frame, 'host, T>,
         host: &mut T::Host<'host>,
     ) -> Option<InstrStop>;
+
+    /// Returns whether this runner can execute frames under `config`.
+    ///
+    /// The EVM calls this when the runner or the execution config changes, not per frame, and
+    /// skips the runner while it returns `false`.
+    fn supports(&self, _config: &ExecutionConfig<T>) -> bool {
+        true
+    }
 }
 
 /// EVM host and transaction dispatcher.
@@ -211,6 +222,7 @@ pub struct Evm<'a, T: EvmTypesHost> {
     execution_config: ExecutionConfig<T>,
     features: EvmFeatures,
     pub(crate) block: BlockEnv<T>,
+    tx_env: TxEnv<T>,
     registry: TxRegistry<T, TxResult<T>>,
     #[derive_where(skip)]
     pub(crate) state: State<'a>,
@@ -223,13 +235,22 @@ pub struct Evm<'a, T: EvmTypesHost> {
     #[derive_where(skip)]
     inspector: Option<InspectorSlot<'a, T>>,
     inspect_system_calls: bool,
+    initial_call_depth: u16,
     #[derive_where(skip)]
     interpreter_runner: Option<Arc<dyn InterpreterRunner<T>>>,
+    /// Whether `interpreter_runner` is set and supports `execution_config`.
+    ///
+    /// Refreshed whenever either changes.
+    #[derive_where(skip)]
+    runner_supported: bool,
     /// The currently running interpreter frame, if any.
     ///
     /// This is passed to the inspector call and create hooks as the parent frame.
     #[derive_where(skip)]
     current_frame: Option<NonNull<Interpreter<'static, 'static, T>>>,
+    /// The number of frames this EVM has entered, which numbers the frame it enters next.
+    #[derive_where(skip)]
+    frames_entered: u64,
     /// The checkpoint the currently running interpreter frame rolls back to if it fails.
     #[derive_where(skip)]
     frame_checkpoint: Option<StateCheckpoint>,
@@ -238,7 +259,11 @@ pub struct Evm<'a, T: EvmTypesHost> {
     #[cfg(feature = "async")]
     #[derive_where(skip)]
     async_stack: r#async::FiberStack,
-    evm_send: bool,
+    /// The erased value types last verified as `Send` by [`Evm::evm_is_send`] or
+    /// [`Evm::evm_is_send_with_inspector`].
+    #[cfg(feature = "async")]
+    #[derive_where(skip)]
+    send_types: Option<ErasedTypeIds>,
 }
 
 impl<'a, T: EvmTypes> Evm<'a, T> {
@@ -345,6 +370,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             features: execution_config.version().features,
             execution_config,
             block,
+            tx_env: TxEnv::<T>::default(),
             registry,
             state: State::new_mono(database),
             ext,
@@ -352,13 +378,17 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             interpreter_pool: InterpreterPool::new(),
             inspector: None,
             inspect_system_calls: false,
+            initial_call_depth: 0,
             interpreter_runner: None,
+            runner_supported: false,
             current_frame: None,
+            frames_entered: 0,
             frame_checkpoint: None,
             running: false,
             #[cfg(feature = "async")]
             async_stack: r#async::FiberStack::default(),
-            evm_send: false,
+            #[cfg(feature = "async")]
+            send_types: None,
         }
     }
 
@@ -410,6 +440,14 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     fn assert_execution_config_mutable(&self) {
         assert!(!self.running, "execution config cannot be modified during EVM execution");
+    }
+
+    #[inline]
+    fn refresh_runner_support(&mut self) {
+        self.runner_supported = self
+            .interpreter_runner
+            .as_ref()
+            .is_some_and(|runner| runner.supports(&self.execution_config));
     }
 
     #[inline]
@@ -480,6 +518,27 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         self.block = block;
     }
 
+    /// Returns the active transaction environment.
+    ///
+    /// Transaction handlers and system calls replace it before executing their initial frame, and
+    /// it keeps the last transaction's values afterwards.
+    #[inline]
+    pub const fn tx_env(&self) -> &TxEnv<T> {
+        &self.tx_env
+    }
+
+    /// Returns the active transaction environment mutably, including during execution.
+    ///
+    /// The current frame and nested frames observe changes on subsequent reads, such as `ORIGIN`
+    /// or `GASPRICE`. Validation, fees, and nonces do not read it, so an inspector can override,
+    /// for example, the origin of a running transaction from its top-level call or create hook
+    /// without affecting how the transaction is charged. Handlers overwrite it when the next
+    /// transaction starts executing.
+    #[inline]
+    pub const fn tx_env_mut(&mut self) -> &mut TxEnv<T> {
+        &mut self.tx_env
+    }
+
     /// Replaces the active execution specification and its fork-dependent dispatch state.
     ///
     /// `execution_config` must have the same base specification as `spec_id`. The transaction
@@ -539,7 +598,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             "execution config spec mismatch"
         );
         let precompiles = boxed_precompile_provider(precompiles);
-        self.block = block;
+        self.set_block(block);
         self.replace_execution_config(execution_config, spec_id, registry, precompiles);
     }
 
@@ -568,9 +627,10 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             execution_config.base_spec_id(),
             "execution config spec mismatch"
         );
-        self.block = block;
+        self.set_block(block);
         self.features = execution_config.version().features;
         self.execution_config = execution_config;
+        self.refresh_runner_support();
     }
 
     #[inline]
@@ -584,9 +644,11 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         self.spec_id = spec_id;
         self.features = execution_config.version().features;
         self.execution_config = execution_config;
+        // Refresh before the old registry and precompiles drop, so an unwinding destructor
+        // cannot leave a stale verdict.
+        self.refresh_runner_support();
         self.registry = registry;
         self.precompiles = precompiles;
-        self.evm_send = false;
     }
 
     /// Returns the accepted-state overlay database.
@@ -606,7 +668,6 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     /// available through [`Self::database_mut`].
     #[inline]
     pub fn overlay_db_mut(&mut self) -> &mut CacheDB<Box<dyn DynDatabase + 'a>> {
-        self.evm_send = false;
         self.state.overlay_db_mut()
     }
 
@@ -638,20 +699,19 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     pub fn set_database(&mut self, database: impl DynDatabase + 'a) {
         self.state.set_initial(database);
-        self.evm_send = false;
     }
 
     #[cfg(feature = "async")]
     #[inline]
-    fn async_stack(&mut self) -> core::ptr::NonNull<r#async::FiberStack> {
-        core::ptr::NonNull::from(&mut self.async_stack)
+    fn async_stack(&mut self) -> NonNull<r#async::FiberStack> {
+        NonNull::from(&mut self.async_stack)
     }
 
     #[cfg(feature = "async")]
     #[inline]
     fn assert_erased_send(&self) {
         assert!(
-            self.evm_send,
+            self.send_types == Some(self.erased_type_ids()),
             "async EVM execution requires EVM erased fields to be verified as Send with \
              Evm::evm_is_send"
         );
@@ -661,10 +721,24 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         );
     }
 
+    #[cfg(feature = "async")]
+    #[inline]
+    fn erased_type_ids(&self) -> ErasedTypeIds {
+        ErasedTypeIds {
+            database: self.database().type_id(),
+            precompiles: self.precompiles().type_id(),
+            inspector: self.inspector().map(|inspector| inspector.type_id()),
+        }
+    }
+
     /// Marks this EVM as thread-sendable after checking the current erased field types.
     ///
     /// This requires no active inspector. Use [`Self::evm_is_send_with_inspector`] when an
     /// inspector is installed.
+    ///
+    /// Async execution re-checks that the erased types are still the verified ones, so replacing
+    /// one with a different type makes it panic until the new types are verified.
+    #[cfg(feature = "async")]
     #[inline]
     pub fn evm_is_send<D, P>(&mut self) -> &mut Self
     where
@@ -675,11 +749,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         self.assert_database_type::<D>();
         self.assert_precompiles_type::<P>();
         assert!(self.inspector.is_none(), "inspector type mismatch");
-        self.evm_send = true;
+        self.send_types = Some(self.erased_type_ids());
         self
     }
 
     /// Marks this EVM as thread-sendable after checking the current erased field types.
+    #[cfg(feature = "async")]
     #[inline]
     pub fn evm_is_send_with_inspector<D, P, I>(&mut self) -> &mut Self
     where
@@ -691,10 +766,11 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         self.assert_database_type::<D>();
         self.assert_precompiles_type::<P>();
         self.assert_inspector_type::<I>();
-        self.evm_send = true;
+        self.send_types = Some(self.erased_type_ids());
         self
     }
 
+    #[cfg(feature = "async")]
     #[inline]
     fn assert_database_type<D: DynDatabase + 'static>(&self)
     where
@@ -703,6 +779,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         assert_eq!(self.database().type_id(), typeid::of::<D>(), "database type mismatch");
     }
 
+    #[cfg(feature = "async")]
     #[inline]
     fn assert_precompiles_type<P: PrecompileProvider<T> + 'static>(&self)
     where
@@ -715,6 +792,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         );
     }
 
+    #[cfg(feature = "async")]
     #[inline]
     fn assert_inspector_type<I: Inspector<T> + 'static>(&self)
     where
@@ -775,7 +853,6 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     /// Returns the mutable EVM state.
     #[inline]
     pub const fn state_mut(&mut self) -> &mut State<'a> {
-        self.evm_send = false;
         &mut self.state
     }
 
@@ -786,9 +863,6 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     }
 
     /// Returns the logs emitted by the current in-flight transaction mutably.
-    ///
-    /// Unlike [`Self::state_mut`], this keeps the EVM verified as `Send`, since logs are not
-    /// erased.
     #[inline]
     pub const fn logs_mut(&mut self) -> &mut Vec<Log> {
         self.state.logs_mut()
@@ -820,9 +894,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     /// Replaces the precompile provider.
     #[inline]
     pub fn set_precompiles(&mut self, precompiles: impl PrecompileProvider<T> + 'a) {
-        self.assert_precompiles_mutable();
-        self.precompiles = boxed_precompile_provider(precompiles);
-        self.evm_send = false;
+        self.set_boxed_precompiles(boxed_precompile_provider(precompiles));
     }
 
     /// Replaces the precompile provider with an already boxed one.
@@ -830,7 +902,6 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     pub fn set_boxed_precompiles(&mut self, precompiles: Box<dyn PrecompileProvider<T> + 'a>) {
         self.assert_precompiles_mutable();
         self.precompiles = precompiles;
-        self.evm_send = false;
     }
 
     /// Returns the precompile provider as `P` if it has that concrete type.
@@ -936,9 +1007,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     /// Sets the active execution inspector.
     #[inline]
     pub fn set_inspector<I: Inspector<T> + 'a>(&mut self, inspector: I) {
-        self.assert_inspector_mutable();
-        self.inspector = Some(InspectorSlot::Owned(boxed_inspector(inspector)));
-        self.evm_send = false;
+        self.set_boxed_inspector(boxed_inspector(inspector));
     }
 
     /// Sets the active boxed execution inspector.
@@ -946,14 +1015,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     pub fn set_boxed_inspector(&mut self, inspector: Box<dyn Inspector<T> + 'a>) {
         self.assert_inspector_mutable();
         self.inspector = Some(InspectorSlot::Owned(inspector));
-        self.evm_send = false;
     }
 
     /// Removes the active execution inspector.
     #[inline]
     pub fn clear_inspector(&mut self) -> Option<Box<dyn Inspector<T> + 'a>> {
         self.assert_inspector_mutable();
-        self.evm_send = false;
         match self.inspector.take()? {
             InspectorSlot::Owned(inspector) => Some(inspector),
             InspectorSlot::Borrowed(_) => unreachable!("borrowed inspector outlived its call"),
@@ -989,11 +1056,58 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         self.inspect_system_calls = inspect;
     }
 
+    /// Returns the inspector-visible depth of top-level messages. Defaults to zero.
+    ///
+    /// The call depth limit and the nested-create nonce check are measured from this depth, so a
+    /// top-level message started at a non-zero depth still gets the full [`CALL_DEPTH_LIMIT`]
+    /// budget below it. Inspectors compare against it to find the top-level message.
+    #[inline]
+    pub const fn initial_call_depth(&self) -> u16 {
+        self.initial_call_depth
+    }
+
+    /// Sets [`Self::initial_call_depth`] for top-level messages started afterwards.
+    ///
+    /// A caller can set it before running a nested transaction, such as an isolated call of a
+    /// test framework that keeps its outer depth, and a transaction handler can set it around the
+    /// messages it runs below an implicit parent, such as the calls of a batch transaction. The
+    /// value stays until it is set again, so a handler that changes it should restore it before
+    /// returning.
+    ///
+    /// It must not be called while a message is executing, such as from an inspector hook or a
+    /// precompile: the running message would then be checked against the new depth. As with
+    /// [`Self::set_execution_config`], only a running interpreter frame is detected.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from inside a running interpreter frame, or if `depth` does not leave room
+    /// in `u16` for the call depth budget and the rejected too-deep message: it must be at most
+    /// `u16::MAX - CALL_DEPTH_LIMIT - 1` (64510).
+    #[inline]
+    pub fn set_initial_call_depth(&mut self, depth: u16) {
+        assert!(
+            self.current_frame.is_none(),
+            "initial call depth cannot be modified while a frame is running"
+        );
+        assert!(
+            depth < u16::MAX - CALL_DEPTH_LIMIT,
+            "initial call depth must leave room for 1024 descendants and the rejected attempt"
+        );
+        self.initial_call_depth = depth;
+    }
+
+    /// Returns the deepest permitted inspector-visible call depth.
+    ///
+    /// [`Self::set_initial_call_depth`] keeps this from overflowing.
+    #[inline]
+    const fn max_call_depth(&self) -> u16 {
+        self.initial_call_depth + CALL_DEPTH_LIMIT
+    }
+
     /// Sets the optional external interpreter runner.
     #[inline]
     pub fn set_interpreter_runner<R: InterpreterRunner<T>>(&mut self, runner: R) {
-        self.assert_interpreter_runner_mutable();
-        self.interpreter_runner = Some(Arc::new(runner));
+        self.set_shared_interpreter_runner(Arc::new(runner));
     }
 
     /// Sets the optional shared external interpreter runner.
@@ -1001,13 +1115,16 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     pub fn set_shared_interpreter_runner(&mut self, runner: Arc<dyn InterpreterRunner<T>>) {
         self.assert_interpreter_runner_mutable();
         self.interpreter_runner = Some(runner);
+        self.refresh_runner_support();
     }
 
     /// Removes the optional external interpreter runner.
     #[inline]
     pub fn clear_interpreter_runner(&mut self) -> Option<Arc<dyn InterpreterRunner<T>>> {
         self.assert_interpreter_runner_mutable();
-        self.interpreter_runner.take()
+        let runner = self.interpreter_runner.take();
+        self.refresh_runner_support();
+        runner
     }
 
     /// Returns the active EVM version.
@@ -1108,14 +1225,24 @@ impl<'guard, 'evm, T: EvmTypesHost> Drop for ExecutionGuard<'guard, 'evm, T> {
     }
 }
 
+/// The concrete types of the erased database, precompile provider, and inspector.
+#[cfg(feature = "async")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ErasedTypeIds {
+    database: TypeId,
+    precompiles: TypeId,
+    inspector: Option<TypeId>,
+}
+
 #[cfg(feature = "async")]
 struct SendEvmRef<'a, 'evm, T: EvmTypesHost> {
     evm: &'a mut Evm<'evm, T>,
 }
 
 #[cfg(feature = "async")]
-// SAFETY: `SendEvmRef` is only constructed by async entrypoints after `Evm::evm_is_send` has
-// verified the concrete erased field types as `Send`.
+// SAFETY: `SendEvmRef` is only constructed by async entrypoints for an `Evm<'static, T>` whose
+// erased field types `Evm::evm_is_send` verified as `Send`. The `'static` bound keeps a verified
+// type from being replaced by a shorter-lived instance of itself, which `TypeId` cannot tell apart.
 unsafe impl<T> Send for SendEvmRef<'_, '_, T>
 where
     T: EvmTypesHost,
@@ -1246,6 +1373,7 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
     + 'fut
     where
         T::Tx: Sync,
+        'a: 'static,
     {
         self.assert_erased_send();
         let stack = self.async_stack();
@@ -1283,17 +1411,14 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     fn execute_message_impl(
         &mut self,
-        tx_env: &TxEnv<T>,
         message: &mut Message<T>,
     ) -> Result<MessageResult<T>, ExecutionError> {
         let mut result = match message.kind {
-            MessageKind::Create | MessageKind::Create2 => {
-                self.execute_create_message(tx_env, message)
-            }
+            MessageKind::Create | MessageKind::Create2 => self.execute_create_message(message),
             MessageKind::Call
             | MessageKind::CallCode
             | MessageKind::DelegateCall
-            | MessageKind::StaticCall => self.execute_call_message(tx_env, message),
+            | MessageKind::StaticCall => self.execute_call_message(message),
         }?;
         // Settle the returning frame's gas for its stop reason at this single exit,
         // rather than in each result builder, so every consumer (parent
@@ -1306,23 +1431,28 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     ///
     /// This is invoked for every message when an inspector is installed; hook overrides skip
     /// execution entirely, including the call depth check.
+    ///
+    /// A `halted` result stands in for the execution: the hooks fire around it, and a hook
+    /// override does not replace it.
     #[inline(never)]
     fn execute_message_inspected<'frame>(
         &mut self,
-        tx_env: &'frame TxEnv<T>,
         message: &'frame mut Message<T>,
+        halted: Option<MessageResult<T>>,
     ) -> Result<MessageResult<T>, ExecutionError> {
         let guard = self.enter_execution();
         let Some(inspector) = guard.evm.active_inspector() else {
-            return guard.evm.execute_message_impl(tx_env, message);
+            return match halted {
+                Some(result) => Ok(result),
+                None => guard.evm.execute_message_impl(message),
+            };
         };
         // SAFETY: The inspector is stored in `self`; the execution guard prevents inspector
         // replacement while the hooks are running.
         let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
-
         // `destination` already holds the create's contract address (set when the message was
         // constructed), so the create hook observes it directly.
-        let is_create = matches!(message.kind, MessageKind::Create | MessageKind::Create2);
+        let is_create = message.kind.is_create();
 
         // Keeps the top-level frame's bytecode alive when a hook replaces `message.code`.
         let top_code;
@@ -1339,13 +1469,15 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             None => {
                 // SAFETY: The message outlives the frame, which is returned to the pool below.
                 let frame_message = unsafe { trustme::decouple_lt(&*message) };
-                let frame = top_frame.insert(guard.evm.interpreter_pool.pop(tx_env, frame_message));
+                let frame = top_frame.insert(guard.evm.interpreter_pool.pop(frame_message));
                 top_code = message.code.clone();
                 // SAFETY: `top_code` owns a clone of the code, so the frame's pointers into it
                 // stay valid even if a hook replaces `message.code`. It is declared before
                 // `top_frame` and dropped after the frame is returned to the pool, which resets
                 // its bytecode borrow.
                 frame.set_bytecode(unsafe { trustme::decouple_lt(&top_code) });
+                // The frame only runs hooks, which can replace the message's input.
+                frame.set_input(&[]);
                 frame.prepare_run(guard.evm);
                 frame
             }
@@ -1361,8 +1493,10 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
 
         let mut result = if let Some(error) = frame.take_error() {
             Err(error)
+        } else if let Some(halted) = halted {
+            Ok(halted)
         } else {
-            inspected.map(Ok).unwrap_or_else(|| guard.evm.execute_message_impl(tx_env, message))
+            inspected.map(Ok).unwrap_or_else(|| guard.evm.execute_message_impl(message))
         };
 
         if let Ok(result) = &mut result {
@@ -1387,16 +1521,8 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline(never)]
     fn execute_create_message(
         &mut self,
-        tx_env: &TxEnv<T>,
         message: &mut Message<T>,
     ) -> Result<MessageResult<T>, ExecutionError> {
-        if message.depth > self.version().max_call_depth() {
-            return Ok(Self::error_message_result(
-                InstrStop::CallTooDeep,
-                message.gas_limit,
-                message.reservoir,
-            ));
-        }
         if let Err(error) = self.prepare_create_message(message) {
             return match error {
                 HostError::Halt(stop) => {
@@ -1415,31 +1541,42 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
                 HostError::Execution(error) => Err(error),
             };
         }
-        message.code_address = message.destination;
-        let input = core::mem::take(&mut message.input);
-        let result = self.run_frame(tx_env, message, checkpoint.clone());
-        message.input = input;
-        let stop = result?;
-        self.finish_create_message_run(checkpoint, &message.destination, stop)
+        // Empty initcode deploys an empty contract without executing the bytecode's padding STOP.
+        let (stop, gas, output) = if message.code.is_empty() {
+            (
+                InstrStop::Stop,
+                Gas::new_with_execution_gas_and_reservoir(message.gas_limit, message.reservoir),
+                Bytes::new(),
+            )
+        } else {
+            let input = core::mem::take(&mut message.input);
+            let result = self.run_frame(message, checkpoint.clone());
+            message.input = input;
+            let stop = result?;
+            let interp = self.interpreter_pool.last_mut().unwrap();
+            (stop, interp.gas(), Bytes::copy_from_slice(interp.output()))
+        };
+        self.finish_create_message_run(checkpoint, &message.destination, stop, gas, output)
     }
 
     #[inline(never)]
     fn prepare_create_message(&mut self, message: &mut Message<T>) -> Result<(), HostError> {
-        let nested = message.depth > self.version().initial_call_depth;
-        let info = if message.value > 0 || nested {
-            self.state.account_info_untracked(&message.caller).map_err(HostError::from)?
+        let nested = message.depth > self.initial_call_depth;
+        // A too-deep create fails on depth alone, without reading the creator.
+        let info = if message.depth <= self.max_call_depth() && (message.value > 0 || nested) {
+            self.state.account_info_untracked(&message.caller)?
         } else {
             None
         };
-
-        if message.value > 0 && info.as_ref().is_none_or(|info| info.balance < message.value) {
-            return Err(InstrStop::OutOfFunds.into());
-        }
-
-        // EIP-2681 caps account nonces at u64::MAX; CREATE/CREATE2 return zero instead of
-        // wrapping or saturating the creator nonce.
-        if nested && info.as_ref().is_some_and(|info| info.nonce == u64::MAX) {
-            return Err(InstrStop::Return.into());
+        let (balance, nonce) = info.as_ref().map_or((Word::ZERO, 0), |i| (i.balance, i.nonce));
+        if let Some(stop) = create_preaccess_failure(
+            balance,
+            nonce,
+            message.value,
+            message.depth,
+            self.initial_call_depth,
+        ) {
+            return Err(stop.into());
         }
 
         // `destination` already holds the contract address (derived when the message was
@@ -1456,9 +1593,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
 
     #[inline(never)]
     fn create_message_account(&mut self, message: &Message<T>) -> Result<(), HostError> {
-        self.state
-            .create_account(&message.caller, &message.destination, &message.value, self.features)
-            .map_err(HostError::from)??;
+        self.state.create_account(
+            &message.caller,
+            &message.destination,
+            &message.value,
+            self.features,
+        )??;
 
         self.log_eip7708_transfer(&message.caller, &message.destination, &message.value);
         Ok(())
@@ -1470,11 +1610,10 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         checkpoint: StateCheckpoint,
         address: &Address,
         stop: InstrStop,
+        mut gas: Gas,
+        mut output: Bytes,
     ) -> Result<MessageResult<T>, ExecutionError> {
-        let interp = self.interpreter_pool.last_mut().unwrap();
-        let mut gas = interp.gas();
-        let output = if stop.is_success() {
-            let mut output = Bytes::copy_from_slice(interp.output());
+        if stop.is_success() {
             if let Err(stop) = self.validate_create_output(&mut gas, &mut output) {
                 self.state.rollback(checkpoint, self.features);
                 return Ok(MessageResultExt {
@@ -1495,12 +1634,9 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
                 self.state.rollback(checkpoint, self.features);
                 return Err(code.into());
             }
-
-            output
         } else {
             self.state.rollback(checkpoint, self.features);
-            Bytes::copy_from_slice(interp.output())
-        };
+        }
 
         Ok(MessageResultExt {
             stop,
@@ -1554,10 +1690,9 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline(never)]
     fn execute_call_message(
         &mut self,
-        tx_env: &TxEnv<T>,
         message: &mut Message<T>,
     ) -> Result<MessageResult<T>, ExecutionError> {
-        if message.depth > self.version().max_call_depth() {
+        if message.depth > self.max_call_depth() {
             return Ok(Self::error_message_result(
                 InstrStop::CallTooDeep,
                 message.gas_limit,
@@ -1593,7 +1728,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
                 ..MessageResultExt::default()
             });
         }
-        let stop = self.run_frame(tx_env, message, checkpoint.clone())?;
+        let stop = self.run_frame(message, checkpoint.clone())?;
         Ok(self.finish_call_message_run(checkpoint, stop))
     }
 
@@ -1678,12 +1813,11 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     fn run_frame(
         &mut self,
-        tx_env: &TxEnv<T>,
         message: &Message<T>,
         checkpoint: StateCheckpoint,
     ) -> Result<InstrStop, ExecutionError> {
         let previous = self.frame_checkpoint.replace(checkpoint);
-        let stop = self.run_interpreter(tx_env, message);
+        let stop = self.run_interpreter(message);
         self.frame_checkpoint = previous;
         stop
     }
@@ -1691,27 +1825,38 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline(never)]
     fn run_interpreter<'frame>(
         &mut self,
-        tx_env: &'frame TxEnv<T>,
         message: &'frame Message<T>,
     ) -> Result<InstrStop, ExecutionError> {
         let guard = self.enter_execution();
-        let mut interp: Box<Interpreter<'frame, 'a, T>> =
-            guard.evm.interpreter_pool.pop(tx_env, message);
+        let mut interp: Box<Interpreter<'frame, 'a, T>> = guard.evm.interpreter_pool.pop(message);
         let interp_ref = interp.as_mut();
+        if let Some((range, frame)) = message.input.borrowed_range() {
+            let memory = guard.evm.caller_memory(frame);
+            // SAFETY: The caller frame is suspended until this frame returns, and `current_frame`
+            // becomes this one below, so nothing can reach the caller's memory in between.
+            interp_ref
+                .set_input(unsafe { trustme::decouple_lt(&memory.as_slice()[range.clone()]) });
+        }
+        interp_ref.lend_memory();
+        guard.evm.frames_entered += 1;
+        interp_ref.set_frame(guard.evm.frames_entered);
+        // The initialize hook can send messages, whose hooks must get this frame and not the
+        // caller, whose memory the input slice points into.
+        let prev_frame = guard
+            .evm
+            .current_frame
+            .replace(NonNull::from(&mut *interp_ref).cast::<Interpreter<'static, 'static, T>>());
         guard.evm.inspect_initialize_interp(interp_ref);
         let inspector = guard.evm.active_inspector().map(|inspector| {
             // SAFETY: The inspector is stored in `self` and remains alive for the duration of the
             // interpreter run.
             unsafe { trustme::decouple_lt_mut(inspector) }
         });
-        let prev_frame = guard
-            .evm
-            .current_frame
-            .replace(NonNull::from(&mut *interp_ref).cast::<Interpreter<'static, 'static, T>>());
-        let interpreter_runner = guard.evm.interpreter_runner.clone();
+        let runner =
+            guard.evm.interpreter_runner.as_ref().filter(|_| guard.evm.runner_supported).cloned();
         let stop = if let Some(inspector) = inspector {
             interp_ref.run_inspect(guard.evm, inspector)
-        } else if let Some(runner) = interpreter_runner
+        } else if let Some(runner) = runner
             && let Some(stop) = runner.run(interp_ref, guard.evm)
         {
             interp_ref.finish_run(stop)
@@ -1734,6 +1879,61 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             inspector.initialize_interp(interp);
         }
     }
+
+    /// Reports a message that halts without executing, such as a transaction's first frame whose
+    /// runtime gas phase ran out of gas.
+    ///
+    /// With an inspector installed, the call or create hook fires and the matching end hook
+    /// receives `result`, as for an executed frame; the hook cannot replace `result`. `result`
+    /// must already have its gas settled for its stop reason.
+    pub fn execute_halted_message(
+        &mut self,
+        message: &mut Message<T>,
+        result: MessageResult<T>,
+    ) -> Result<MessageResult<T>, ExecutionError> {
+        if self.inspector.is_some() {
+            return self.execute_message_inspected(message, Some(result));
+        }
+        Ok(result)
+    }
+}
+
+impl<T: EvmTypesHost> Evm<'_, T> {
+    /// Returns the bytes of `message`'s input, reading a range of the caller's memory from the
+    /// running caller frame.
+    ///
+    /// The bytes borrow the EVM, so a precompile cannot send a message, whose hooks could change
+    /// the caller's memory, while it holds them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the input is a range of memory and no frame runs, the running frame is not the
+    /// frame that made the input, or the range is out of bounds of its memory. Each means that the
+    /// message did not come from a call instruction of the running frame: copy a borrowed input
+    /// with [`MessageInput::to_bytes`](crate::interpreter::MessageInput::to_bytes) before
+    /// forwarding it.
+    #[inline]
+    pub fn message_input<'m>(&'m self, message: &'m Message<T>) -> &'m [u8] {
+        match message.input.borrowed_range() {
+            None => message.input.as_owned().map_or(&[][..], |input| &input[..]),
+            Some((range, frame)) => &self.caller_memory(frame).as_slice()[range.clone()],
+        }
+    }
+
+    /// Returns the memory of the running frame, which must be the frame with the entry number
+    /// `frame`.
+    #[inline]
+    fn caller_memory(&self, frame: u64) -> &Memory {
+        let caller = self.current_frame.expect("a call input must come from a running frame");
+        // SAFETY: The running frame is suspended on this call stack.
+        let caller = unsafe { caller.as_ref() };
+        assert_eq!(
+            caller.frame(),
+            frame,
+            "a call input must be resolved against the frame that made it",
+        );
+        caller.memory()
+    }
 }
 
 impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
@@ -1749,6 +1949,14 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
         &self.block
     }
 
+    fn tx_env(&mut self) -> &TxEnv<T> {
+        &self.tx_env
+    }
+
+    fn initial_call_depth(&self) -> u16 {
+        self.initial_call_depth
+    }
+
     fn load_account(
         &mut self,
         address: &Address,
@@ -1762,35 +1970,24 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
         };
         let is_cold = account.warm();
 
-        let (balance, nonce, code_hash, exists, is_empty) = match account.get() {
-            Some(info) => (info.balance, info.nonce, info.code_hash, true, info.is_empty()),
-            None => (Word::ZERO, 0, B256::ZERO, false, true),
+        let is_empty_for_new_account_gas = account.is_empty_for_new_account_gas(self.features);
+        let (balance, nonce, code_hash, is_empty) = match account.get() {
+            Some(info) => (info.balance, info.nonce, info.code_hash, info.is_empty()),
+            None => (Word::ZERO, 0, B256::ZERO, true),
         };
 
         // load code
-        let code = if load_code {
-            account.load_code().map_err(HostError::from)?
-        } else {
-            Bytecode::default()
-        };
+        let code = if load_code { account.load_code()? } else { Bytecode::default() };
         Ok(AccountLoad {
             balance,
             nonce,
             code_hash,
             code,
-            exists,
             is_empty,
+            is_empty_for_new_account_gas,
             is_cold,
             _non_exhaustive: (),
         })
-    }
-
-    fn target_is_empty_for_new_account_gas(
-        &mut self,
-        address: &Address,
-        features: EvmFeatures,
-    ) -> Result<bool, DatabaseError> {
-        Ok(self.state.account(address)?.is_empty_for_new_account_gas(features))
     }
 
     fn block_hash(&mut self, number: &Word) -> Result<B256, DatabaseError> {
@@ -1874,14 +2071,13 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
     #[inline]
     fn execute_message(
         &mut self,
-        tx_env: &TxEnv<T>,
         message: &mut Message<T>,
     ) -> Result<MessageResult<T>, ExecutionError> {
         let checkpoint = self.state.checkpoint();
         let result = if self.inspector.is_some() {
-            self.execute_message_inspected(tx_env, message)
+            self.execute_message_inspected(message, None)
         } else {
-            self.execute_message_impl(tx_env, message)
+            self.execute_message_impl(message)
         };
         if result.is_err() {
             self.state.rollback(checkpoint, self.features);
@@ -1896,19 +2092,12 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
         skip_cold_load: bool,
     ) -> Result<SelfDestructResult, HostError> {
         let features = self.features;
-        let eip2929 = features.contains(EvmFeatures::EIP2929);
         let (is_cold, target_is_empty_for_new_account_gas) =
-            match self.state.account_with_skip(target, eip2929 && skip_cold_load) {
-                Ok(mut account) => {
-                    let is_cold = account.warm() && eip2929;
-                    (is_cold, account.is_empty_for_new_account_gas(features))
-                }
+            match self.state.account_with_skip(target, skip_cold_load) {
+                Ok(mut account) => (account.warm(), account.is_empty_for_new_account_gas(features)),
                 Err(LoadError::ColdLoadSkipped) => return Err(InstrStop::OutOfGas.into()),
                 Err(code) => return Err(code.into()),
             };
-        if skip_cold_load && is_cold {
-            return Err(InstrStop::OutOfGas.into());
-        }
         let (previously_destroyed, balance, should_destroy) = {
             let account = self.state.account(contract)?;
             let should_destroy = !features.contains(EvmFeatures::EIP6780) || account.is_created();
@@ -1916,8 +2105,7 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
         };
 
         if contract != target {
-            let transferred =
-                self.state.transfer(contract, target, &balance).map_err(HostError::from)?;
+            let transferred = self.state.transfer(contract, target, &balance)?;
             if transferred {
                 self.log_eip7708_transfer(contract, target, &balance);
             }
@@ -1953,10 +2141,11 @@ pub struct AccountLoad {
     pub code_hash: B256,
     /// Account bytecode.
     pub code: Bytecode,
-    /// Whether the account exists in state.
-    pub exists: bool,
     /// Whether the account is empty.
     pub is_empty: bool,
+    /// Whether the account is empty for new-account gas: absent or empty under EIP-161, absent
+    /// and untouched before it.
+    pub is_empty_for_new_account_gas: bool,
     /// Whether the account access was cold.
     pub is_cold: bool,
     #[doc(hidden)] // Not public API. Please use an existing constructor.
@@ -2055,15 +2244,11 @@ fn eip7708_transfer_log(from: &Address, to: &Address, value: &Word) -> Option<Lo
     if value.is_zero() || from == to {
         return None;
     }
-    let topics = vec![
-        EIP7708_TRANSFER_TOPIC,
-        B256::left_padding_from(from.as_slice()),
-        B256::left_padding_from(to.as_slice()),
-    ];
-    Some(Log {
-        address: SYSTEM_ADDRESS,
-        data: LogData::new_unchecked(topics, Bytes::copy_from_slice(&value.to_be_bytes::<32>())),
-    })
+    Some(Log::new_unchecked(
+        SYSTEM_ADDRESS,
+        vec![EIP7708_TRANSFER_TOPIC, from.into_word(), to.into_word()],
+        Bytes::from(value.to_be_bytes::<32>()),
+    ))
 }
 
 #[cfg(test)]
@@ -2072,12 +2257,16 @@ mod tests {
     use crate::{
         BaseEvmConfigSelector, BaseEvmTypes, NoopInspector, Precompiles, SpecId, Version,
         bytecode::Bytecode,
-        env::{BlockEnvExt, TxEnvExt},
-        ethereum::{RecoveredTxEnvelope, TxEnvelope, ethereum_tx_registry},
+        constants::CALL_DEPTH_LIMIT,
+        env::BlockEnvExt,
+        ethereum::{TxEnvelope, ethereum_tx_registry},
         interpreter::{GasTracker, Interpreter, Message, MessageExt, MessageKind, op},
         precompiles::{Precompile, PrecompileError, PrecompileId, PrecompileMap},
         registry::{HandlerError, TxRequest, handler},
-        test_utils::{legacy_bytecode, push_address},
+        test_utils::{
+            handle_test_tx, legacy_bytecode, memory_input_call_code, push_address, test_tx,
+        },
+        utils::address_to_word,
     };
     use alloc::{borrow::Cow, string::ToString, sync::Arc, vec, vec::Vec};
     use alloy_consensus::{TxLegacy, transaction::Recovered};
@@ -2124,22 +2313,6 @@ mod tests {
         assert_eq!(*evm.ext(), 42);
     }
 
-    fn test_tx(value: u64) -> RecoveredTxEnvelope {
-        Recovered::new_unchecked(
-            TxEnvelope::Legacy(TxLegacy { nonce: value, ..TxLegacy::default() }),
-            Address::ZERO,
-        )
-    }
-
-    fn handle_test_tx(req: TxRequest<'_, '_, BaseEvmTypes, TxLegacy>) -> HandlerResult<TxResult> {
-        let _ = req.host.spec_id();
-        Ok(TxResultExt {
-            status: true,
-            total_gas_spent: req.tx.nonce + 1,
-            ..TxResultExt::default()
-        })
-    }
-
     #[derive(Debug)]
     struct TestInterpreterRunner {
         stop: Option<InstrStop>,
@@ -2167,14 +2340,13 @@ mod tests {
             Precompiles::base(SpecId::OSAKA),
         );
         evm.set_interpreter_runner(TestInterpreterRunner { stop, calls: Arc::clone(&calls) });
-        let tx_env = TxEnvExt::default();
         let message = MessageExt {
             gas_limit: 30_000,
             code: Bytecode::new_legacy(Bytes::copy_from_slice(bytecode)),
             ..Default::default()
         };
 
-        let stop = evm.run_interpreter(&tx_env, &message).unwrap();
+        let stop = evm.run_interpreter(&message).unwrap();
 
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         stop
@@ -2188,10 +2360,7 @@ mod tests {
     ) -> HandlerResult<TxResult> {
         let value = Word::from(req.tx.nonce);
         req.host.state.storage_slot(&LIFECYCLE_ACCOUNT, LIFECYCLE_STORAGE_KEY)?.write(value);
-        req.host.state.log(Log {
-            address: LIFECYCLE_ACCOUNT,
-            data: LogData::new_unchecked(vec![], Bytes::new()),
-        });
+        req.host.state.log(Log::new_unchecked(LIFECYCLE_ACCOUNT, vec![], Bytes::new()));
         Ok(TxResultExt { status: true, total_gas_spent: req.tx.nonce, ..TxResultExt::default() })
     }
 
@@ -2199,11 +2368,11 @@ mod tests {
         req: TxRequest<'_, '_, BaseEvmTypes, TxLegacy>,
     ) -> HandlerResult<TxResult> {
         let account = req.host.state.account(&LIFECYCLE_ACCOUNT)?;
-        assert_eq!(account.balance(), Word::from(1));
+        assert_eq!(account.balance(), Word::ONE);
         drop(account);
 
         let slot = req.host.state.storage_slot(&LIFECYCLE_ACCOUNT, LIFECYCLE_STORAGE_KEY)?;
-        assert_eq!(slot.current(), Word::from(1));
+        assert_eq!(slot.current(), Word::ONE);
 
         Ok(TxResultExt { status: true, ..TxResultExt::default() })
     }
@@ -2238,7 +2407,7 @@ mod tests {
             destination: address,
             call_target: address,
             caller: Address::ZERO,
-            input: Bytes::new(),
+            input: Default::default(),
             value: U256::ZERO,
             code: Bytecode::default(),
             code_address: address,
@@ -2261,10 +2430,11 @@ mod tests {
         }
 
         let precompiles = precompiles_with([test_precompile(TEST_PRECOMPILE, |evm, _, _| {
-            evm.log(Log {
-                address: TEST_PRECOMPILE,
-                data: LogData::new_unchecked(Vec::new(), Bytes::from_static(b"precompile")),
-            });
+            evm.log(Log::new_unchecked(
+                TEST_PRECOMPILE,
+                Vec::new(),
+                Bytes::from_static(b"precompile"),
+            ));
             Ok(PrecompileOutput::new(Bytes::new()))
         })]);
         let mut evm = Evm::<BaseEvmTypes>::new(
@@ -2277,12 +2447,12 @@ mod tests {
         evm.set_inspector(LogInspector::default());
         let mut message = precompile_message(TEST_PRECOMPILE);
 
-        let result = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message).unwrap();
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
 
         assert_eq!(result.stop, InstrStop::Return);
         let inspector = evm.clear_inspector_as::<LogInspector>().unwrap();
         assert_eq!(inspector.0.len(), 1);
-        assert_eq!(inspector.0.as_slice(), evm.logs());
+        assert_eq!(inspector.0, evm.logs());
     }
 
     #[test]
@@ -2301,7 +2471,7 @@ mod tests {
                 let mut child = precompile_message(INNER_TEST_PRECOMPILE);
                 child.depth = message.depth + 1;
                 child.input = message.input.clone();
-                Host::execute_message(evm, &TxEnvExt::default(), &mut child)?;
+                Host::execute_message(evm, &mut child)?;
                 evm.log(Log { address: TEST_PRECOMPILE, data: LogData::default() });
                 Ok(PrecompileOutput::new(Bytes::new()))
             }),
@@ -2328,10 +2498,9 @@ mod tests {
             evm.set_inspector(LogInspector::default());
             let mut message = precompile_message(TEST_PRECOMPILE);
             if revert {
-                message.input = Bytes::from_static(b"revert");
+                message.input = Bytes::from_static(b"revert").into();
             }
-            let result =
-                Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message).unwrap();
+            let result = Host::execute_message(&mut evm, &mut message).unwrap();
 
             assert_eq!(result.stop, InstrStop::Return);
             let inspector = evm.clear_inspector_as::<LogInspector>().unwrap();
@@ -2377,8 +2546,7 @@ mod tests {
 
         for address in [TEST_PRECOMPILE, INNER_TEST_PRECOMPILE] {
             let mut message = precompile_message(address);
-            let result =
-                Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message).unwrap();
+            let result = Host::execute_message(&mut evm, &mut message).unwrap();
 
             assert_eq!(result.stop, InstrStop::PrecompileOOG);
             assert_eq!(result.gas.remaining(), 0);
@@ -2394,9 +2562,9 @@ mod tests {
         let mut database = InMemoryDB::default();
         database.insert_account_info(
             &LIFECYCLE_ACCOUNT,
-            AccountInfo::default().with_balance(Word::from(1)),
+            AccountInfo::default().with_balance(Word::ONE),
         );
-        database.insert_account_storage(&LIFECYCLE_ACCOUNT, &LIFECYCLE_STORAGE_KEY, &Word::from(1));
+        database.insert_account_storage(&LIFECYCLE_ACCOUNT, &LIFECYCLE_STORAGE_KEY, &Word::ONE);
         Evm::<BaseEvmTypes>::new(
             SpecId::OSAKA,
             BlockEnvExt::default(),
@@ -2415,9 +2583,9 @@ mod tests {
         let mut database = InMemoryDB::default();
         database.insert_account_info(
             &LIFECYCLE_ACCOUNT,
-            AccountInfo::default().with_balance(Word::from(1)),
+            AccountInfo::default().with_balance(Word::ONE),
         );
-        database.insert_account_storage(&LIFECYCLE_ACCOUNT, &LIFECYCLE_STORAGE_KEY, &Word::from(1));
+        database.insert_account_storage(&LIFECYCLE_ACCOUNT, &LIFECYCLE_STORAGE_KEY, &Word::ONE);
         Evm::<BaseEvmTypes>::new(
             SpecId::OSAKA,
             BlockEnvExt::default(),
@@ -2429,12 +2597,11 @@ mod tests {
 
     #[test]
     fn owned_database_error_survives_nested_precompile_calls() {
-        use crate::{DatabaseError, evm::bal::BalError};
         let precompiles = precompiles_with([
             test_precompile(TEST_PRECOMPILE, |evm, _, _| {
                 let mut child = precompile_message(INNER_TEST_PRECOMPILE);
                 child.depth = 1;
-                Host::execute_message(evm, &TxEnvExt::default(), &mut child)?;
+                Host::execute_message(evm, &mut child)?;
                 panic!("execution must abort on a database error");
             }),
             test_precompile(INNER_TEST_PRECOMPILE, |_, _, _| {
@@ -2452,11 +2619,7 @@ mod tests {
             InMemoryDB::default(),
             precompiles,
         );
-        let result = Host::execute_message(
-            &mut evm,
-            &TxEnvExt::default(),
-            &mut precompile_message(TEST_PRECOMPILE),
-        );
+        let result = Host::execute_message(&mut evm, &mut precompile_message(TEST_PRECOMPILE));
         let ExecutionError::Database(error) = result.unwrap_err() else {
             panic!("expected database error")
         };
@@ -2481,7 +2644,7 @@ mod tests {
             Host::load_account(&mut evm, &address, true, true),
             Err(HostError::Halt(InstrStop::OutOfGas))
         ));
-        let stats = evm.database().downcast_ref::<DbStats<InMemoryDB>>().unwrap().counts();
+        let stats = evm.database_as::<DbStats<InMemoryDB>>().unwrap().counts();
         assert_eq!(stats.get_account, 0);
         assert_eq!(stats.get_code_by_hash, 0);
 
@@ -2491,7 +2654,7 @@ mod tests {
             Host::sload(&mut evm, &address, &Word::ZERO, true),
             Err(HostError::Halt(InstrStop::OutOfGas))
         ));
-        let stats = evm.database().downcast_ref::<DbStats<InMemoryDB>>().unwrap().counts();
+        let stats = evm.database_as::<DbStats<InMemoryDB>>().unwrap().counts();
         assert_eq!(stats.get_account, 1);
         assert_eq!(stats.get_storage, 0);
         assert_eq!(stats.get_code_by_hash, 0);
@@ -2512,7 +2675,7 @@ mod tests {
 
         impl Error for TestPrecompileError {}
 
-        let contract = Address::from([0xbb; 20]);
+        let contract = Address::repeat_byte(0xbb);
         let mut code = vec![op::PUSH1, 0, op::PUSH1, 0, op::PUSH1, 0, op::PUSH1, 0, op::PUSH1, 0];
         push_address(&mut code, &FATAL_PRECOMPILE_ADDRESS);
         code.extend([
@@ -2550,7 +2713,7 @@ mod tests {
             ..MessageExt::default()
         };
 
-        let result = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message);
+        let result = Host::execute_message(&mut evm, &mut message);
 
         let ExecutionError::Fatal(error) = result.unwrap_err() else {
             panic!("expected fatal precompile error")
@@ -2562,7 +2725,7 @@ mod tests {
             !pending
                 .accounts
                 .get(&contract)
-                .is_some_and(|account| account.storage.slots.contains_key(&Word::from(1)))
+                .is_some_and(|account| account.storage.slots.contains_key(&Word::ONE))
         );
     }
 
@@ -2570,7 +2733,7 @@ mod tests {
     fn precompile_oog_halt_remains_recoverable_by_parent_call() {
         const OOG_PRECOMPILE_ADDRESS: Address = Address::with_last_byte(0x44);
 
-        let contract = Address::from([0xbc; 20]);
+        let contract = Address::repeat_byte(0xbc);
         let mut code = vec![op::PUSH1, 0, op::PUSH1, 0, op::PUSH1, 0, op::PUSH1, 0, op::PUSH1, 0];
         push_address(&mut code, &OOG_PRECOMPILE_ADDRESS);
         code.extend([
@@ -2608,7 +2771,7 @@ mod tests {
             ..MessageExt::default()
         };
 
-        let result = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message).unwrap();
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
 
         assert_eq!(result.stop, InstrStop::Stop);
         evm.state.finalize_transaction_(Version::base(SpecId::OSAKA));
@@ -2617,7 +2780,7 @@ mod tests {
             pending
                 .accounts
                 .get(&contract)
-                .is_some_and(|account| account.storage.slots.contains_key(&Word::from(1)))
+                .is_some_and(|account| account.storage.slots.contains_key(&Word::ONE))
         );
     }
 
@@ -2636,7 +2799,7 @@ mod tests {
 
         impl Error for TestPrecompileError {}
 
-        let caller = Address::from([0xaa; 20]);
+        let caller = Address::repeat_byte(0xaa);
         let tx = Recovered::new_unchecked(
             TxEnvelope::Legacy(TxLegacy {
                 gas_limit: 50_000,
@@ -2659,13 +2822,13 @@ mod tests {
             precompiles,
         );
 
-        let error = evm.transact(&tx).map(ExecutedTx::discard).unwrap_err();
+        let error = evm.call_tx(&tx).unwrap_err();
         let HandlerError::Fatal(error) = error else { panic!("expected fatal precompile error") };
         assert!(error.downcast_ref::<TestPrecompileError>().is_some());
         assert_eq!(error.to_string(), "test precompile error");
         evm.set_precompiles(Precompiles::base(SpecId::OSAKA));
         let next = evm.transact(&tx).unwrap().discard();
-        assert!(next.status);
+        assert!(next.is_success());
         assert!(error.downcast_ref::<TestPrecompileError>().is_some());
     }
 
@@ -2915,8 +3078,7 @@ mod tests {
             code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
             ..MessageExt::default()
         };
-        let tx_env = TxEnvExt::default();
-        let _ = evm.run_interpreter(&tx_env, &message);
+        let _ = evm.run_interpreter(&message);
     }
 
     #[test]
@@ -2941,9 +3103,8 @@ mod tests {
             code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
             ..MessageExt::default()
         };
-        let tx_env = TxEnvExt::default();
 
-        let _ = evm.run_interpreter(&tx_env, &message);
+        let _ = evm.run_interpreter(&message);
     }
 
     #[test]
@@ -2999,10 +3160,68 @@ mod tests {
             code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
             ..MessageExt::default()
         };
-        let tx_env = TxEnvExt::default();
-        let _ = evm.run_interpreter(&tx_env, &message);
+        let _ = evm.run_interpreter(&message);
         assert_eq!(evm.block().number, Word::from(123));
         assert_eq!(evm.block().timestamp, Word::from(124));
+    }
+
+    #[test]
+    fn tx_env_mut_during_transaction_overrides_origin() {
+        struct OriginInspector(Address);
+
+        impl Inspector<BaseEvmTypes> for OriginInspector {
+            fn call(
+                &mut self,
+                interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                message: &mut Message<BaseEvmTypes>,
+            ) -> Option<MessageResult<BaseEvmTypes>> {
+                if message.depth == 0 {
+                    interp.host().tx_env_mut().origin = self.0;
+                }
+                None
+            }
+        }
+
+        let caller = Address::repeat_byte(0xaa);
+        let origin = Address::repeat_byte(0xbb);
+        let target = Address::repeat_byte(0x11);
+        let inner = Address::repeat_byte(0x22);
+        // SSTORE(0, ORIGIN), then CALL(inner).
+        let mut code = vec![op::ORIGIN, op::PUSH0, op::SSTORE];
+        code.extend([op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH20]);
+        code.extend(inner.0);
+        code.extend([op::GAS, op::CALL, op::STOP]);
+        // SSTORE(1, ORIGIN)
+        let inner_code = vec![op::ORIGIN, op::PUSH1, 1, op::SSTORE, op::STOP];
+        let mut database = InMemoryDB::default();
+        for (address, code) in [(target, code), (inner, inner_code)] {
+            database.insert_account_info(
+                &address,
+                AccountInfo::default().with_nonce(1).with_code(legacy_bytecode(code)),
+            );
+        }
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::CANCUN,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::CANCUN),
+            database,
+            Precompiles::base(SpecId::CANCUN),
+        );
+        let tx = Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                to: TxKind::Call(target),
+                gas_limit: 500_000,
+                ..Default::default()
+            }),
+            caller,
+        );
+        let executed = evm.transact_with_inspector(&tx, &mut OriginInspector(origin)).unwrap();
+        assert!(executed.commit().is_success());
+
+        let origin_word = address_to_word(&origin);
+        assert_eq!(evm.state.storage_slot_untracked(&target, &Word::ZERO).unwrap(), origin_word);
+        assert_eq!(evm.state.storage_slot_untracked(&inner, &Word::ONE).unwrap(), origin_word);
+        assert_eq!(evm.read_account_info(&caller).unwrap().unwrap().nonce, 1);
     }
 
     #[test]
@@ -3034,8 +3253,7 @@ mod tests {
             code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
             ..MessageExt::default()
         };
-        let tx_env = TxEnvExt::default();
-        let _ = evm.run_interpreter(&tx_env, &message);
+        let _ = evm.run_interpreter(&message);
     }
 
     #[derive(Clone, Copy)]
@@ -3087,11 +3305,11 @@ mod tests {
             }
             TopLevelInspectorHook::Call => {
                 let mut message = MessageExt { kind: MessageKind::Call, ..Default::default() };
-                let _ = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message);
+                let _ = Host::execute_message(&mut evm, &mut message);
             }
             TopLevelInspectorHook::Create => {
                 let mut message = MessageExt { kind: MessageKind::Create, ..Default::default() };
-                let _ = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message);
+                let _ = Host::execute_message(&mut evm, &mut message);
             }
         }
     }
@@ -3123,10 +3341,10 @@ mod tests {
             assert_eq!(message.depth, 67);
             assert_eq!(message.destination, TEST_PRECOMPILE);
             assert_eq!(message.caller, Address::with_last_byte(0x7a));
-            assert_eq!(message.input, Bytes::from_static(b"message input"));
+            assert_eq!(message.input.as_owned().unwrap()[..], *b"message input");
             assert_eq!(message.value, U256::from(99));
             assert_eq!(message.code_address, TEST_PRECOMPILE);
-            Ok(PrecompileOutput::new(Bytes::copy_from_slice(&evm.block.number.to_be_bytes::<32>())))
+            Ok(PrecompileOutput::new(Bytes::from(evm.block.number.to_be_bytes::<32>())))
         })]);
         let mut evm = Evm::<BaseEvmTypes>::new(
             SpecId::OSAKA,
@@ -3143,7 +3361,7 @@ mod tests {
             destination: address,
             call_target: address,
             caller: Address::with_last_byte(0x7a),
-            input: Bytes::from_static(b"message input"),
+            input: Bytes::from_static(b"message input").into(),
             value: U256::from(99),
             code: Bytecode::default(),
             code_address: address,
@@ -3238,6 +3456,93 @@ mod tests {
         assert_eq!(run_with_test_interpreter_runner(None, &[op::STOP]), InstrStop::Stop);
     }
 
+    #[derive(Debug)]
+    struct SpecBoundRunner {
+        spec_id: SpecId,
+        chain_id: u64,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl InterpreterRunner<BaseEvmTypes> for SpecBoundRunner {
+        fn run<'frame, 'host>(
+            &self,
+            _interpreter: &mut Interpreter<'frame, 'host, BaseEvmTypes>,
+            _host: &mut Evm<'host, BaseEvmTypes>,
+        ) -> Option<InstrStop> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Some(InstrStop::Return)
+        }
+
+        fn supports(&self, config: &ExecutionConfig<BaseEvmTypes>) -> bool {
+            config.base_spec_id() == self.spec_id && config.version().chain_id == self.chain_id
+        }
+    }
+
+    #[test]
+    fn interpreter_runner_support_follows_runner_and_execution_config() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let message = MessageExt {
+            gas_limit: 30_000,
+            code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
+            ..Default::default()
+        };
+        let run = |evm: &mut Evm<'_, BaseEvmTypes>| {
+            let stop = evm.run_interpreter(&message).unwrap();
+            (stop, calls.load(Ordering::Relaxed))
+        };
+        let set_spec = |evm: &mut Evm<'_, BaseEvmTypes>, spec_id: SpecId| {
+            evm.set_execution_config(
+                ExecutionConfig::for_base_spec::<BaseEvmConfigSelector>(spec_id),
+                spec_id,
+                TxRegistry::new(),
+                Precompiles::base(spec_id),
+            );
+        };
+
+        evm.set_shared_interpreter_runner(Arc::new(SpecBoundRunner {
+            spec_id: SpecId::PRAGUE,
+            chain_id: Version::new(SpecId::PRAGUE).chain_id,
+            calls: Arc::clone(&calls),
+        }));
+        assert_eq!(run(&mut evm), (InstrStop::Stop, 0));
+
+        set_spec(&mut evm, SpecId::PRAGUE);
+        assert_eq!(run(&mut evm), (InstrStop::Return, 1));
+
+        set_spec(&mut evm, SpecId::OSAKA);
+        assert_eq!(run(&mut evm), (InstrStop::Stop, 1));
+
+        set_spec(&mut evm, SpecId::PRAGUE);
+        assert_eq!(run(&mut evm), (InstrStop::Return, 2));
+
+        let mut version = Version::new(SpecId::PRAGUE);
+        version.chain_id += 1;
+        evm.set_block_and_execution_config_within_spec(
+            BlockEnvExt::default(),
+            ExecutionConfig::for_spec_and_version(SpecId::PRAGUE, version),
+        );
+        assert_eq!(run(&mut evm), (InstrStop::Stop, 2));
+
+        evm.set_block_and_execution_config_within_spec(
+            BlockEnvExt::default(),
+            ExecutionConfig::for_base_spec::<BaseEvmConfigSelector>(SpecId::PRAGUE),
+        );
+        assert_eq!(run(&mut evm), (InstrStop::Return, 3));
+
+        let runner = evm.clear_interpreter_runner().unwrap();
+        assert_eq!(run(&mut evm), (InstrStop::Stop, 3));
+
+        evm.set_shared_interpreter_runner(runner);
+        assert_eq!(run(&mut evm), (InstrStop::Return, 4));
+    }
+
     #[test]
     fn dispatches_transaction_with_dynamic_version() {
         fn handle_test_tx_version(
@@ -3306,20 +3611,20 @@ mod tests {
             TxEnvelope::as_legacy,
             handler(|_| Ok(()), |req, ()| fail(req)),
         );
-        let error = evm.transact(&test_tx(7)).map(ExecutedTx::discard).unwrap_err();
+        let error = evm.call_tx(&test_tx(7)).unwrap_err();
         let HandlerError::Fatal(error) = error else { panic!("expected fatal handler error") };
         assert_eq!(error.to_string(), "handler failed");
         assert!(evm.logs().is_empty());
         assert_eq!(
             evm.state.storage_slot_untracked(&LIFECYCLE_ACCOUNT, &LIFECYCLE_STORAGE_KEY).unwrap(),
-            Word::from(1)
+            Word::ONE
         );
         evm.registry.register(
             TEST_TX_TYPE,
             TxEnvelope::as_legacy,
             handler(|_| Ok(()), |req, ()| handle_lifecycle_tx(req)),
         );
-        assert!(evm.transact(&test_tx(9)).unwrap().commit().status);
+        assert!(evm.transact(&test_tx(9)).unwrap().commit().is_success());
     }
 
     #[test]
@@ -3332,7 +3637,7 @@ mod tests {
         assert_eq!(outcome.logs.len(), 1);
         assert_eq!(
             evm.state.storage_slot_untracked(&LIFECYCLE_ACCOUNT, &LIFECYCLE_STORAGE_KEY).unwrap(),
-            Word::from(1)
+            Word::ONE
         );
     }
 
@@ -3351,11 +3656,11 @@ mod tests {
         assert_eq!(outcome.logs.len(), 1);
         let storage = sink.storage_sorted();
         assert_eq!(storage.len(), 1);
-        assert_eq!(storage[0].1.original, Word::from(1));
+        assert_eq!(storage[0].1.original, Word::ONE);
         assert_eq!(storage[0].1.current, Word::from(7));
         assert_eq!(
             evm.state.storage_slot_untracked(&LIFECYCLE_ACCOUNT, &LIFECYCLE_STORAGE_KEY).unwrap(),
-            Word::from(1)
+            Word::ONE
         );
     }
 
@@ -3400,11 +3705,11 @@ mod tests {
             .storage;
         let slot =
             overlay.slots.get(&LIFECYCLE_STORAGE_KEY).expect("storage slot should be present");
-        assert_eq!(slot.value.original, Word::from(1));
+        assert_eq!(slot.value.original, Word::ONE);
         assert_eq!(slot.value.current, Word::from(7));
         assert_eq!(
             evm.state.storage_slot_untracked(&LIFECYCLE_ACCOUNT, &LIFECYCLE_STORAGE_KEY).unwrap(),
-            Word::from(1)
+            Word::ONE
         );
     }
 
@@ -3429,7 +3734,7 @@ mod tests {
         // Detaching accepted nothing into this EVM's overlay.
         assert_eq!(
             evm.state.storage_slot_untracked(&LIFECYCLE_ACCOUNT, &LIFECYCLE_STORAGE_KEY).unwrap(),
-            Word::from(1)
+            Word::ONE
         );
     }
 
@@ -3468,7 +3773,7 @@ mod tests {
 
         let storage = block_state.storage_sorted();
         assert_eq!(storage.len(), 1);
-        assert_eq!(storage[0].1.original, Word::from(1));
+        assert_eq!(storage[0].1.original, Word::ONE);
         assert_eq!(storage[0].1.current, Word::from(9));
         assert_eq!(
             evm.state.storage_slot_untracked(&LIFECYCLE_ACCOUNT, &LIFECYCLE_STORAGE_KEY).unwrap(),
@@ -3513,10 +3818,10 @@ mod tests {
         // Taking the BAL yields a canonical EIP-7928 list and resets the index.
         let alloy = BlockAccessList::from(evm.state.take_bal_builder().expect("bal is present"));
         assert_eq!(alloy.len(), 1);
-        assert_eq!(alloy[0].address, LIFECYCLE_ACCOUNT);
+        assert_eq!(alloy[0].address(), LIFECYCLE_ACCOUNT);
         assert_eq!(alloy[0].storage_changes.len(), 1);
         assert_eq!(alloy[0].storage_changes[0].slot, LIFECYCLE_STORAGE_KEY);
-        assert_eq!(alloy[0].storage_changes[0].changes.len(), 2);
+        assert_eq!(alloy[0].storage_changes[0].len(), 2);
         assert_eq!(evm.state.bal_index(), BlockAccessIndex::PRE_EXECUTION);
         assert!(evm.state.bal_builder().is_none());
     }
@@ -3566,7 +3871,7 @@ mod tests {
         let slots = changes.storage.changed_slots().collect::<Vec<_>>();
         assert_eq!(slots.len(), 1);
         assert_eq!(*slots[0].0, LIFECYCLE_STORAGE_KEY);
-        assert_eq!(slots[0].1.original, Word::from(1));
+        assert_eq!(slots[0].1.original, Word::ONE);
         assert_eq!(slots[0].1.current, Word::from(7));
 
         let _ = executed.commit();
@@ -3583,7 +3888,7 @@ mod tests {
 
         assert_eq!(
             evm.state.storage_slot_untracked(&LIFECYCLE_ACCOUNT, &LIFECYCLE_STORAGE_KEY).unwrap(),
-            Word::from(1)
+            Word::ONE
         );
     }
 
@@ -3596,7 +3901,7 @@ mod tests {
             InMemoryDB::default(),
             Precompiles::base(SpecId::OSAKA),
         );
-        let contract = Address::from([0x11; 20]);
+        let contract = Address::repeat_byte(0x11);
         let bytecode = Bytecode::new_legacy(Bytes::from_static(&[op::ADDRESS, op::STOP]));
         let mut message = MessageExt {
             kind: MessageKind::Call,
@@ -3607,8 +3912,8 @@ mod tests {
             ..MessageExt::default()
         };
 
-        let result = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message).unwrap();
-        assert!(result.stop.is_success());
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+        assert!(result.is_success());
     }
 
     #[test]
@@ -3661,7 +3966,7 @@ mod tests {
             Db::new(FailingStorageDb),
             Precompiles::base(SpecId::OSAKA),
         );
-        let contract = Address::from([0x11; 20]);
+        let contract = Address::repeat_byte(0x11);
         let bytecode = Bytecode::new_legacy(Bytes::from_static(&[op::PUSH0, op::SLOAD]));
         let mut message = MessageExt {
             kind: MessageKind::Call,
@@ -3672,7 +3977,7 @@ mod tests {
             ..MessageExt::default()
         };
 
-        let result = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message);
+        let result = Host::execute_message(&mut evm, &mut message);
 
         let ExecutionError::Database(error) = result.unwrap_err() else {
             panic!("expected database error")
@@ -3681,10 +3986,7 @@ mod tests {
         assert!(error.downcast_ref::<FailingDbError>().is_some());
         assert_eq!(error.to_string(), "storage read failed");
         message.code = Bytecode::new_legacy(Bytes::from_static(&[op::STOP]));
-        assert_eq!(
-            Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message).unwrap().stop,
-            InstrStop::Stop
-        );
+        assert_eq!(Host::execute_message(&mut evm, &mut message).unwrap().stop, InstrStop::Stop);
     }
 
     #[test]
@@ -3696,7 +3998,7 @@ mod tests {
             InMemoryDB::default(),
             Precompiles::base(SpecId::OSAKA),
         );
-        let contract = Address::from([0x11; 20]);
+        let contract = Address::repeat_byte(0x11);
         let key = Word::ZERO;
         let bytecode =
             Bytecode::new_legacy(Bytes::from_static(&[op::PUSH1, 0, op::SLOAD, op::STOP]));
@@ -3709,7 +4011,7 @@ mod tests {
             ..MessageExt::default()
         };
 
-        let result = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message).unwrap();
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
 
         assert_eq!(result.stop, InstrStop::OutOfGas);
         assert!(!evm.state.storage(&contract).unwrap().is_warm(&key));
@@ -3745,7 +4047,7 @@ mod tests {
                     self.target_reads.fetch_add(1, Ordering::SeqCst);
                     return Err(SelfdestructTargetLoadError);
                 }
-                Ok(Some(AccountInfo::default().with_balance(Word::from(1))))
+                Ok(Some(AccountInfo::default().with_balance(Word::ONE)))
             }
 
             fn get_code_by_hash(&mut self, _code_hash: &B256) -> Result<Bytecode, Self::Error> {
@@ -3772,8 +4074,8 @@ mod tests {
             legacy_bytecode(code)
         }
 
-        let contract = Address::from([0xbb; 20]);
-        let target = Address::from([0xcc; 20]);
+        let contract = Address::repeat_byte(0xbb);
+        let target = Address::repeat_byte(0xcc);
         let target_reads = Arc::new(AtomicUsize::new(0));
         let database = SelfdestructTargetLoadDb { target, target_reads: Arc::clone(&target_reads) };
         let mut evm = Evm::<BaseEvmTypes>::new(
@@ -3791,7 +4093,7 @@ mod tests {
             code: selfdestruct_to_code(&target),
             ..MessageExt::default()
         };
-        let result = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message).unwrap();
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
 
         assert_eq!(result.stop, InstrStop::OutOfGas);
         assert_eq!(target_reads.load(Ordering::SeqCst), 0);
@@ -3799,10 +4101,10 @@ mod tests {
 
     #[test]
     fn frontier_code_deposit_oog_creates_empty_contract() {
-        let caller = Address::from([0x11; 20]);
-        let created = Address::from([0x22; 20]);
+        let caller = Address::repeat_byte(0x11);
+        let created = Address::repeat_byte(0x22);
         let mut database = InMemoryDB::default();
-        database.insert_account_info(&caller, AccountInfo::default().with_balance(Word::from(1)));
+        database.insert_account_info(&caller, AccountInfo::default().with_balance(Word::ONE));
         let mut evm = Evm::<BaseEvmTypes>::new(
             SpecId::FRONTIER,
             BlockEnvExt::default(),
@@ -3821,19 +4123,18 @@ mod tests {
             ..MessageExt::default()
         };
 
-        let result = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message).unwrap();
-        assert!(result.stop.is_success());
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+        assert!(result.is_success());
 
         evm.state.finalize_transaction_(Version::base(SpecId::FRONTIER));
         let pending = evm.state.take_pending_state();
-        let account =
-            pending.accounts.get(&created).and_then(|entry| entry.present.as_ref()).unwrap();
+        let account = pending.account_info(&created).unwrap();
         assert!(account.is_empty_code_hash());
     }
 
     #[test]
     fn frontier_materialized_empty_account_is_created() {
-        let target = Address::from([0x22; 20]);
+        let target = Address::repeat_byte(0x22);
         let mut evm = Evm::<BaseEvmTypes>::new(
             SpecId::FRONTIER,
             BlockEnvExt::default(),
@@ -3851,10 +4152,10 @@ mod tests {
 
     #[test]
     fn homestead_code_deposit_oog_fails_create() {
-        let caller = Address::from([0x11; 20]);
-        let created = Address::from([0x22; 20]);
+        let caller = Address::repeat_byte(0x11);
+        let created = Address::repeat_byte(0x22);
         let mut database = InMemoryDB::default();
-        database.insert_account_info(&caller, AccountInfo::default().with_balance(Word::from(1)));
+        database.insert_account_info(&caller, AccountInfo::default().with_balance(Word::ONE));
         let mut evm = Evm::<BaseEvmTypes>::new(
             SpecId::HOMESTEAD,
             BlockEnvExt::default(),
@@ -3873,7 +4174,7 @@ mod tests {
             ..MessageExt::default()
         };
 
-        let result = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message).unwrap();
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
         assert_eq!(result.stop, InstrStop::OutOfGas);
         assert!(result.output.is_empty());
 
@@ -3884,10 +4185,10 @@ mod tests {
 
     #[test]
     fn create_validation_failure_clears_output() {
-        let caller = Address::from([0x11; 20]);
-        let created = Address::from([0x22; 20]);
+        let caller = Address::repeat_byte(0x11);
+        let created = Address::repeat_byte(0x22);
         let mut database = InMemoryDB::default();
-        database.insert_account_info(&caller, AccountInfo::default().with_balance(Word::from(1)));
+        database.insert_account_info(&caller, AccountInfo::default().with_balance(Word::ONE));
         let mut evm = Evm::<BaseEvmTypes>::new(
             SpecId::LONDON,
             BlockEnvExt::default(),
@@ -3915,7 +4216,7 @@ mod tests {
             code,
             ..MessageExt::default()
         };
-        let result = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message).unwrap();
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
 
         assert_eq!(result.stop, InstrStop::CreateContractStartingWithEF);
         assert!(result.output.is_empty());
@@ -3923,10 +4224,10 @@ mod tests {
 
     #[test]
     fn create_size_limit_failure_clears_output() {
-        let caller = Address::from([0x11; 20]);
-        let created = Address::from([0x22; 20]);
+        let caller = Address::repeat_byte(0x11);
+        let created = Address::repeat_byte(0x22);
         let mut database = InMemoryDB::default();
-        database.insert_account_info(&caller, AccountInfo::default().with_balance(Word::from(1)));
+        database.insert_account_info(&caller, AccountInfo::default().with_balance(Word::ONE));
         let mut evm = Evm::<BaseEvmTypes>::new(
             SpecId::SPURIOUS_DRAGON,
             BlockEnvExt::default(),
@@ -3950,7 +4251,7 @@ mod tests {
             code,
             ..MessageExt::default()
         };
-        let result = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message).unwrap();
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
 
         assert_eq!(result.stop, InstrStop::CreateContractSizeLimit);
         assert!(result.output.is_empty());
@@ -3958,10 +4259,10 @@ mod tests {
 
     #[test]
     fn staticcall_touches_empty_existing_destination() {
-        let target = Address::from([0x11; 20]);
+        let target = Address::repeat_byte(0x11);
         let mut database = InMemoryDB::default();
         database.insert_account_info(&target, AccountInfo::default());
-        database.insert_account_storage(&target, &Word::ZERO, &Word::from(1));
+        database.insert_account_storage(&target, &Word::ZERO, &Word::ONE);
         let mut evm = Evm::<BaseEvmTypes>::new(
             SpecId::SPURIOUS_DRAGON,
             BlockEnvExt::default(),
@@ -3977,8 +4278,8 @@ mod tests {
             ..MessageExt::default()
         };
 
-        let result = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message).unwrap();
-        assert!(result.stop.is_success());
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+        assert!(result.is_success());
 
         evm.state.finalize_transaction_(Version::base(SpecId::SPURIOUS_DRAGON));
         let pending = evm.state.take_pending_state();
@@ -3990,13 +4291,12 @@ mod tests {
 
     #[test]
     fn delegatecall_does_not_touch_empty_code_address() {
-        let destination = Address::from([0x11; 20]);
-        let code_address = Address::from([0x22; 20]);
+        let destination = Address::repeat_byte(0x11);
+        let code_address = Address::repeat_byte(0x22);
         let mut database = InMemoryDB::default();
-        database
-            .insert_account_info(&destination, AccountInfo::default().with_balance(Word::from(1)));
+        database.insert_account_info(&destination, AccountInfo::default().with_balance(Word::ONE));
         database.insert_account_info(&code_address, AccountInfo::default());
-        database.insert_account_storage(&code_address, &Word::ZERO, &Word::from(1));
+        database.insert_account_storage(&code_address, &Word::ZERO, &Word::ONE);
         let mut evm = Evm::<BaseEvmTypes>::new(
             SpecId::SPURIOUS_DRAGON,
             BlockEnvExt::default(),
@@ -4012,8 +4312,8 @@ mod tests {
             ..MessageExt::default()
         };
 
-        let result = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message).unwrap();
-        assert!(result.stop.is_success());
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+        assert!(result.is_success());
 
         evm.state.finalize_transaction_(Version::base(SpecId::SPURIOUS_DRAGON));
         let pending = evm.state.take_pending_state();
@@ -4030,8 +4330,8 @@ mod tests {
 
     #[test]
     fn transfer_moves_value() {
-        let from = Address::from([0x01; 20]);
-        let to = Address::from([0x02; 20]);
+        let from = Address::repeat_byte(0x01);
+        let to = Address::repeat_byte(0x02);
         let mut state = State::new(InMemoryDB::default());
         state.account(&from).unwrap().add_balance(U256::from(10));
 
@@ -4056,8 +4356,8 @@ mod tests {
 
     #[test]
     fn amsterdam_call_value_emits_eip7708_log() {
-        let caller = Address::from([0x01; 20]);
-        let target = Address::from([0x02; 20]);
+        let caller = Address::repeat_byte(0x01);
+        let target = Address::repeat_byte(0x02);
         let mut database = InMemoryDB::default();
         database.insert_account_info(&caller, AccountInfo::default().with_balance(U256::from(10)));
         let mut evm = Evm::<BaseEvmTypes>::new(
@@ -4078,8 +4378,8 @@ mod tests {
             ..MessageExt::default()
         };
 
-        let result = Host::execute_message(&mut evm, &TxEnvExt::default(), &mut message).unwrap();
-        assert!(result.stop.is_success());
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+        assert!(result.is_success());
 
         let version = *evm.version();
         evm.state.finalize_transaction_(&version);
@@ -4087,20 +4387,13 @@ mod tests {
         assert_eq!(logs.len(), 1);
         let log = &logs[0];
         assert_eq!(log.address, SYSTEM_ADDRESS);
-        assert_eq!(
-            log.topics(),
-            &[
-                EIP7708_TRANSFER_TOPIC,
-                B256::left_padding_from(caller.as_slice()),
-                B256::left_padding_from(target.as_slice()),
-            ]
-        );
-        assert_eq!(log.data.data, Bytes::copy_from_slice(&U256::from(7).to_be_bytes::<32>()));
+        assert_eq!(log.topics(), &[EIP7708_TRANSFER_TOPIC, caller.into_word(), target.into_word()]);
+        assert_eq!(log.data.data, Bytes::from(B256::with_last_byte(7)));
     }
 
     #[test]
     fn eip8246_selfdestruct_preserves_balance_at_finalization() {
-        let contract = Address::from([0x11; 20]);
+        let contract = Address::repeat_byte(0x11);
         let code = Bytecode::new_legacy(Bytes::from_static(&[op::STOP]));
         let mut database = InMemoryDB::default();
         database.insert_account_info(
@@ -4124,13 +4417,12 @@ mod tests {
         assert!(info.is_empty_code_hash());
 
         let pending = state.take_pending_state();
-        assert!(pending.accounts.contains_key(&contract), "account change recorded");
-        assert!(pending.selfdestructs.contains(&contract));
+        assert!(pending.accounts[&contract].flags.contains(AccountFlags::DESTROYED));
     }
 
     #[test]
-    fn commit_transaction_clears_detached_selfdestructs() {
-        let contract = Address::from([0x44; 20]);
+    fn commit_transaction_clears_detached_destroyed_flag() {
+        let contract = Address::repeat_byte(0x44);
         let code = Bytecode::new_legacy(Bytes::from_static(&[op::STOP]));
         let mut database = InMemoryDB::default();
         database.insert_account_info(&contract, AccountInfo::default().with_code(code));
@@ -4148,7 +4440,7 @@ mod tests {
 
     #[test]
     fn eip8246_selfdestruct_zero_balance_is_deleted() {
-        let contract = Address::from([0x22; 20]);
+        let contract = Address::repeat_byte(0x22);
         let code = Bytecode::new_legacy(Bytes::from_static(&[op::STOP]));
         let mut database = InMemoryDB::default();
         database.insert_account_info(&contract, AccountInfo::default().with_code(code));
@@ -4163,7 +4455,7 @@ mod tests {
 
     #[test]
     fn pre_eip8246_selfdestruct_burns_balance_by_deleting_account() {
-        let contract = Address::from([0x33; 20]);
+        let contract = Address::repeat_byte(0x33);
         let code = Bytecode::new_legacy(Bytes::from_static(&[op::STOP]));
         let mut database = InMemoryDB::default();
         database.insert_account_info(
@@ -4347,7 +4639,7 @@ mod tests {
         {
             assert_eq!(steps.load(Ordering::Relaxed), 0);
         }
-        assert!(evm.call_tx(&tx).unwrap().status);
+        assert!(evm.call_tx(&tx).unwrap().is_success());
     }
 
     #[test]
@@ -4370,10 +4662,7 @@ mod tests {
                         .storage_slot(&LIFECYCLE_ACCOUNT, LIFECYCLE_STORAGE_KEY)?
                         .write(Word::from(99));
                     req.host.state.account(&LIFECYCLE_ACCOUNT)?.bump_nonce();
-                    req.host.state.log(Log {
-                        address: LIFECYCLE_ACCOUNT,
-                        data: LogData::new_unchecked(vec![], Bytes::new()),
-                    });
+                    req.host.state.log(Log::new_unchecked(LIFECYCLE_ACCOUNT, vec![], Bytes::new()));
                     if let Some(error) = errors.get(req.tx.nonce as usize) {
                         return Err(error.clone());
                     }
@@ -4394,7 +4683,7 @@ mod tests {
                 evm.state
                     .storage_slot_untracked(&LIFECYCLE_ACCOUNT, &LIFECYCLE_STORAGE_KEY)
                     .unwrap(),
-                Word::from(1)
+                Word::ONE
             );
         }
     }
@@ -4529,16 +4818,14 @@ mod tests {
         let created = caller.create(nonce);
         let mut database = InMemoryDB::default();
         database.insert_account_info(&caller, AccountInfo::default().with_nonce(nonce));
-        let mut version = Version::new(spec);
-        version.initial_call_depth = initial_call_depth;
-        let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
-            ExecutionConfig::for_spec_and_version(spec, version),
+        let mut evm = Evm::<BaseEvmTypes>::new(
             spec,
             BlockEnvExt::default(),
             ethereum_tx_registry(spec),
             database,
             Precompiles::base(spec),
         );
+        evm.set_initial_call_depth(initial_call_depth);
         // The nested transaction root also creates a child, which must still bump its creator.
         let tx = Recovered::new_unchecked(
             TxEnvelope::Legacy(TxLegacy {
@@ -4551,7 +4838,7 @@ mod tests {
             caller,
         );
         let executed = evm.transact(&tx).unwrap();
-        assert!(executed.result().status);
+        assert!(executed.result().is_success());
         let pending = executed.detach().pending_state;
         assert_eq!(pending.account_info(&caller).unwrap().nonce, nonce + 1);
         assert_eq!(pending.account_info(&created).unwrap().nonce, 2);
@@ -4607,7 +4894,7 @@ mod tests {
             caller,
         );
         let executed = evm.transact(&tx).unwrap();
-        assert!(executed.result().status);
+        assert!(executed.result().is_success());
         for (address, touched) in [(target, true), (read, false), (child, false), (leaf, false)] {
             let changes = executed.account_changes().find(|c| c.address == address).unwrap();
             assert_eq!(changes.touched, touched, "{address}");
@@ -4632,7 +4919,7 @@ mod tests {
             caller,
         );
         let next = evm.transact(&tx).unwrap();
-        assert!(next.result().status);
+        assert!(next.result().is_success());
         assert!(!next.account_changes().find(|c| c.address == target).unwrap().touched);
     }
 
@@ -4664,23 +4951,22 @@ mod tests {
         );
 
         let executed = evm.transact(&tx).unwrap();
-        assert!(executed.result().status);
+        assert!(executed.result().is_success());
         let changes = executed.changes();
         assert!(!changes.is_empty());
         assert_eq!(changes.account_info(&caller).unwrap().nonce, 1);
         let slot = changes.account_changes_for(&target).unwrap().storage.slots[&Word::ZERO].value;
-        assert_eq!(slot.current, Word::from(1));
-        let mut in_place = changes.account_changes().map(|c| c.address).collect::<Vec<_>>();
+        assert_eq!(slot.current, Word::ONE);
+        let mut in_place = executed.account_changes().map(|c| c.address).collect::<Vec<_>>();
         in_place.sort();
         let _ = executed.discard();
 
         // Discarding after inspection leaves the accepted state unchanged, so the same transaction
         // executes again, and its detached state reports the same accounts.
         let executed = evm.transact(&tx).unwrap();
-        assert!(executed.result().status);
+        assert!(executed.result().is_success());
         let pending = executed.detach().pending_state;
-        let mut detached =
-            pending.changes().account_changes().map(|c| c.address).collect::<Vec<_>>();
+        let mut detached = pending.account_changes().map(|c| c.address).collect::<Vec<_>>();
         detached.sort();
         assert_eq!(in_place, detached);
         assert_eq!(pending.changes().account_info(&caller).unwrap().nonce, 1);
@@ -4723,7 +5009,7 @@ mod tests {
                         code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
                         ..MessageExt::default()
                     };
-                    Host::execute_message(req.host, &TxEnvExt::default(), &mut message)?;
+                    Host::execute_message(req.host, &mut message)?;
                     Ok(TxResultExt::default())
                 },
             ),
@@ -4841,7 +5127,7 @@ mod tests {
                         code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
                         ..MessageExt::default()
                     };
-                    Host::execute_message(req.host, &TxEnvExt::default(), &mut message)?;
+                    Host::execute_message(req.host, &mut message)?;
                     Ok(TxResultExt::default())
                 },
             ),
@@ -4854,27 +5140,6 @@ mod tests {
 
         assert!(result.is_err());
         assert!(evm.logs().is_empty());
-    }
-
-    #[cfg(feature = "async")]
-    #[test]
-    #[should_panic(expected = "async EVM execution cannot run with a borrowed inspector")]
-    fn transact_with_inspector_rejects_nested_async_send() {
-        let mut evm = scoped_inspector_evm();
-        evm.registry.register(
-            TEST_TX_TYPE,
-            TxEnvelope::as_legacy,
-            handler(
-                |_| Ok(()),
-                |req: TxRequest<'_, '_, BaseEvmTypes, TxLegacy>, ()| {
-                    drop(req.host.transact_async_send(&test_tx(1)));
-                    Ok(TxResultExt::default())
-                },
-            ),
-        );
-        evm.evm_is_send::<InMemoryDB, Precompiles<BaseEvmTypes>>();
-
-        let _ = evm.transact_with_inspector(&test_tx(0), &mut CallCounter::default());
     }
 
     #[test]
@@ -4896,5 +5161,255 @@ mod tests {
         );
 
         let _ = evm.transact_with_inspector(&test_tx(0), &mut CallCounter::default());
+    }
+
+    #[test]
+    fn set_initial_call_depth_offsets_message_depths_and_limit() {
+        #[derive(Default)]
+        struct DepthInspector(Vec<u16>);
+
+        impl Inspector<BaseEvmTypes> for DepthInspector {
+            fn call(
+                &mut self,
+                _interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                message: &mut Message<BaseEvmTypes>,
+            ) -> Option<MessageResult<BaseEvmTypes>> {
+                self.0.push(message.depth);
+                None
+            }
+        }
+
+        let target = Address::repeat_byte(0x11);
+        let child = Address::repeat_byte(0x22);
+        let mut code = vec![op::PUSH0; 5];
+        push_address(&mut code, &child);
+        code.extend([op::GAS, op::CALL, op::POP, op::STOP]);
+        let mut database = InMemoryDB::default();
+        database
+            .insert_account_info(&target, AccountInfo::default().with_code(legacy_bytecode(code)));
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::CANCUN,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::CANCUN),
+            database,
+            Precompiles::base(SpecId::CANCUN),
+        );
+        evm.set_initial_call_depth(7);
+        assert_eq!(evm.initial_call_depth(), 7);
+
+        let tx = Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                to: TxKind::Call(target),
+                gas_limit: 100_000,
+                ..Default::default()
+            }),
+            Address::repeat_byte(0xaa),
+        );
+        let mut inspector = DepthInspector::default();
+        let executed = evm.transact_with_inspector(&tx, &mut inspector).unwrap();
+        assert!(executed.result().is_success());
+        drop(executed);
+        assert_eq!(inspector.0, [7, 8]);
+
+        // The full call depth budget remains below the new initial depth.
+        for (depth, stop) in [
+            (7 + CALL_DEPTH_LIMIT, InstrStop::Stop),
+            (7 + CALL_DEPTH_LIMIT + 1, InstrStop::CallTooDeep),
+        ] {
+            let mut message = MessageExt {
+                depth,
+                gas_limit: 50_000,
+                code: legacy_bytecode(vec![op::STOP]),
+                ..MessageExt::default()
+            };
+            let result = Host::execute_message(&mut evm, &mut message).unwrap();
+            assert_eq!(result.stop, stop);
+        }
+    }
+
+    #[test]
+    fn set_initial_call_depth_from_transaction_handler() {
+        let registry = TxRegistry::new().with_handler(
+            TEST_TX_TYPE,
+            TxEnvelope::as_legacy,
+            handler(
+                |_| Ok(()),
+                |req: TxRequest<'_, '_, BaseEvmTypes, TxLegacy>, ()| {
+                    req.host.set_initial_call_depth(1);
+                    let depth = req.host.initial_call_depth();
+                    req.host.set_initial_call_depth(0);
+                    Ok(TxResultExt {
+                        status: true,
+                        total_gas_spent: depth.into(),
+                        ..TxResultExt::default()
+                    })
+                },
+            ),
+        );
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            registry,
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+
+        let executed = evm.transact(&test_tx(0)).unwrap();
+        assert_eq!(executed.discard().tx_gas_used(), 1);
+        assert_eq!(evm.initial_call_depth(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "initial call depth cannot be modified while a frame is running")]
+    fn set_initial_call_depth_panics_while_frame_is_running() {
+        struct DepthSettingInspector;
+
+        impl Inspector<BaseEvmTypes> for DepthSettingInspector {
+            fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                interp.host().set_initial_call_depth(1);
+            }
+        }
+
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        evm.set_inspector(DepthSettingInspector);
+        let message = MessageExt {
+            code: Bytecode::new_legacy(Bytes::from_static(&[op::STOP])),
+            ..MessageExt::default()
+        };
+        let _ = evm.run_interpreter(&message);
+    }
+
+    #[test]
+    #[should_panic]
+    fn set_initial_call_depth_rejects_invalid_depth() {
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        evm.set_initial_call_depth(u16::MAX - CALL_DEPTH_LIMIT);
+    }
+
+    #[test]
+    fn hook_resizing_caller_memory_keeps_precompile_input_readable() {
+        // Grows and overwrites the caller's memory in the hook of a message that a precompile
+        // sends, after the precompile read its input from that memory.
+        struct OverwriteCallerMemory;
+
+        impl Inspector<BaseEvmTypes> for OverwriteCallerMemory {
+            fn call(
+                &mut self,
+                interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                message: &mut Message,
+            ) -> Option<MessageResult<BaseEvmTypes>> {
+                if message.destination == INNER_TEST_PRECOMPILE {
+                    let memory = interp.memory_mut();
+                    memory.resize(0, 1 << 20).unwrap();
+                    memory.set(0, &[0xbb; 32]);
+                }
+                None
+            }
+        }
+
+        let precompiles = precompiles_with([
+            test_precompile(TEST_PRECOMPILE, |evm, message, _| {
+                let input = Bytes::copy_from_slice(evm.message_input(message));
+                let mut child = precompile_message(INNER_TEST_PRECOMPILE);
+                child.depth = message.depth + 1;
+                Host::execute_message(evm, &mut child)?;
+                // The input is a range of the caller's memory, which the hook changed.
+                assert_eq!(evm.message_input(message), [0xbb; 32]);
+                Ok(PrecompileOutput::new(input))
+            }),
+            test_precompile(INNER_TEST_PRECOMPILE, |_, _, _| {
+                Ok(PrecompileOutput::new(Bytes::new()))
+            }),
+        ]);
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            precompiles,
+        );
+        evm.set_inspector(OverwriteCallerMemory);
+        let code = memory_input_call_code(TEST_PRECOMPILE, op::CALL);
+        let mut message =
+            MessageExt { gas_limit: 100_000, code: legacy_bytecode(code), ..Default::default() };
+
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+
+        assert_eq!(result.stop, InstrStop::Return);
+        assert_eq!(result.output[..], [0xaa; 32]);
+    }
+
+    #[test]
+    fn initialize_hook_message_keeps_caller_memory() {
+        const CALLEE: Address = Address::with_last_byte(0xca);
+
+        struct SendOnInitialize;
+
+        impl Inspector<BaseEvmTypes> for SendOnInitialize {
+            fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                if interp.message().destination == CALLEE {
+                    let mut message = precompile_message(INNER_TEST_PRECOMPILE);
+                    message.depth = interp.message().depth + 1;
+                    Host::execute_message(interp.host(), &mut message).unwrap();
+                }
+            }
+
+            fn call(
+                &mut self,
+                interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                message: &mut Message,
+            ) -> Option<MessageResult<BaseEvmTypes>> {
+                if message.destination == INNER_TEST_PRECOMPILE {
+                    let memory = interp.memory_mut();
+                    memory.resize(0, 1 << 20).unwrap();
+                    memory.set(0, &[0xbb; 64]);
+                }
+                None
+            }
+        }
+
+        let precompiles = precompiles_with([test_precompile(INNER_TEST_PRECOMPILE, |_, _, _| {
+            Ok(PrecompileOutput::new(Bytes::new()))
+        })]);
+        let mut database = InMemoryDB::default();
+        let echo = [
+            op::CALLDATASIZE,
+            op::PUSH0,
+            op::PUSH0,
+            op::CALLDATACOPY,
+            op::CALLDATASIZE,
+            op::PUSH0,
+            op::RETURN,
+        ];
+        database
+            .insert_account_info(&CALLEE, AccountInfo::default().with_code(legacy_bytecode(echo)));
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            database,
+            precompiles,
+        );
+        evm.set_inspector(SendOnInitialize);
+        let code = memory_input_call_code(CALLEE, op::CALL);
+        let mut message =
+            MessageExt { gas_limit: 100_000, code: legacy_bytecode(code), ..Default::default() };
+
+        let result = Host::execute_message(&mut evm, &mut message).unwrap();
+
+        assert_eq!(result.stop, InstrStop::Return);
+        assert_eq!(result.output[..], [0xaa; 32]);
     }
 }

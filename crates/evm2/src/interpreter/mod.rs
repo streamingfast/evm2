@@ -32,7 +32,10 @@ mod memory;
 pub use memory::Memory;
 
 mod message;
-pub use message::{Message, MessageExt, MessageKind, derive_create_destination};
+pub use message::{
+    Message, MessageExt, MessageInput, MessageKind, create_preaccess_failure,
+    derive_create_destination,
+};
 
 mod host;
 pub use host::{Host, MessageResult, MessageResultExt};
@@ -65,6 +68,8 @@ pub enum InstrStop {
     CallTooDeep,
     /// Insufficient funds for transfer.
     OutOfFunds,
+    /// Nonce overflow.
+    NonceOverflow,
 
     // Halt Codes
     /// Out of gas error.
@@ -101,8 +106,6 @@ pub enum InstrStop {
     CreateCollision,
     /// Error in precompiled contract execution.
     PrecompileError,
-    /// Nonce overflow.
-    NonceOverflow,
     /// Exceeded contract size limit during creation.
     CreateContractSizeLimit,
     /// Created contract starts with invalid bytes (`0xEF`).
@@ -113,6 +116,11 @@ pub enum InstrStop {
     FatalExternalError,
     /// Invalid encoding of an instruction's immediate operand.
     InvalidImmediateEncoding,
+    /// The inspector's config changed while a `hooked` instruction ran. The dispatch exits with
+    /// this stop after the instruction, and the frame continues on the table for the new config. No
+    /// instruction returns it, and a frame never reports it.
+    #[doc(hidden)]
+    Reload,
 }
 
 impl InstrStop {
@@ -123,16 +131,26 @@ impl InstrStop {
         matches!(self, Self::Stop | Self::Return | Self::SelfDestruct)
     }
 
-    /// Returns whether execution reverted without an exceptional halt.
+    /// Returns whether execution ended with the `REVERT` opcode.
     #[inline]
     pub const fn is_revert(self) -> bool {
-        matches!(self, Self::Revert | Self::CallTooDeep | Self::OutOfFunds)
+        matches!(self, Self::Revert)
+    }
+
+    /// Returns whether the frame failed without an exceptional halt, so its unused gas returns to
+    /// the caller.
+    ///
+    /// This is the `REVERT` opcode and the failures of a call or create before its frame ran:
+    /// [`Self::CallTooDeep`], [`Self::OutOfFunds`] and [`Self::NonceOverflow`].
+    #[inline]
+    pub const fn is_frame_revert(self) -> bool {
+        matches!(self, Self::Revert | Self::CallTooDeep | Self::OutOfFunds | Self::NonceOverflow)
     }
 
     /// Returns whether execution halted exceptionally.
     #[inline]
     pub const fn is_halt(self) -> bool {
-        !self.is_success() && !self.is_revert()
+        !self.is_success() && !self.is_frame_revert()
     }
 
     /// Returns whether execution ran out of gas or exceeded the memory limit.
